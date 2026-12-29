@@ -1,0 +1,84 @@
+[package]
+name = "browser-shell"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+description = "Waypoint desktop browser"
+default-run="waypoint"
+
+[[bin]]
+name = "waypoint"
+path = "src/main.rs"
+
+[dependencies]
+eframe = {version="=0.32.3", default-features=false, features=["glow","default_fonts","x11"]}
+winit = {version="0.30",default-features=false,features=["x11","rwh_06"]}
+url = "2.5"
+encoding_rs = "0.8"
+base64 = "0.23"
+percent-encoding = "2"
+blitz-dom = {version="=0.3.0-beta.8", default-features=false, features=["floats","complex-scripts","writing-mode","text-transform-icu","system-fonts","svg"]}
+blitz-html = {version="=0.3.0-beta.8", default-features=false}
+blitz-traits = "=0.3.0-beta.8"
+image = {version = "0.25", default-features=false,features=["png","jpeg","gif","webp","ico","bmp"]}
+data-url = "0.3"
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+
+[profile.dev]
+debug = 0
+incremental = false
+[profile.release]
+strip = true
+codegen-units = 128
+opt-level = 1
+[profile.release.package.stylo]
+opt-level = 1
+codegen-units = 128
+[profile.dev.package.vello_cpu]
+opt-level = 1
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = {version="0.14",default-features=false,features=["fontconfig-dlopen"]}
+
+[dependencies.browser-dom]
+path="../browser-dom-v2/dom"
+[dependencies.browser-css]
+path="../browser-css-v3"
+[dependencies.browser-text]
+path="../browser-text"
+[dependencies.browser-image]
+path="../browser-image"
+[dependencies.browser-layout]
+path="../browser-layout"
+[dependencies.browser-paint]
+features=["desktop"]
+path="../browser-paint"
+[dependencies.browser-compositor]
+path="../browser-compositor"
+[dependencies.browser-loader]
+path="../browser-loader-hybrid"
+[dependencies.waypoint-storage]
+default-features=false
+path="../browser-storage"
+[dependencies.tokio]
+version="1"
+features=["rt-multi-thread","net","time"]
+[dependencies.getrandom]
+version="0.4"
+[dependencies.tempfile]
+version="3"
+[target.'cfg(windows)'.dependencies]
+rfd={version="0.15",default-features=false}
+windows-sys={version="0.61",features=["Win32_Foundation","Win32_Security_Cryptography","Win32_System_Memory","Win32_UI_WindowsAndMessaging"]}
+[patch.crates-io]
+stylo = { path = "../browser-layout/vendor/stylo" }
+blitz-dom = {path="../browser-layout/vendor/blitz-dom"}
+taffy = {path="../browser-layout/vendor/taffy"}
+stylo_taffy = {path="../browser-layout/vendor/stylo_taffy"}
+parley = { path = "../browser-layout/vendor/parley" }
+
+[[bin]]
+name="waypoint-image"
+path="src/image_worker.rs"

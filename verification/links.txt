@@ -1,0 +1,3 @@
+chromium 32 32
+firefox 32 32
+webkit 32 32

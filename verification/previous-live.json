@@ -1,0 +1,107 @@
+[
+  {
+    "extent": [
+      1120.0,
+      318.0
+    ],
+    "requests_finished": 0,
+    "resource_failures": 0,
+    "scroll": [
+      0.0,
+      0.0
+    ],
+    "size": [
+      1120,
+      710
+    ],
+    "status": 200,
+    "title": "Example Domain",
+    "url": "https://example.com/",
+    "link_count": 0,
+    "nonempty_png": true
+  },
+  {
+    "extent": [
+      1120.0,
+      3518.0
+    ],
+    "requests_finished": 13,
+    "resource_failures": 0,
+    "scroll": [
+      0.0,
+      0.0
+    ],
+    "size": [
+      1120,
+      710
+    ],
+    "status": 200,
+    "title": "Rust Programming Language",
+    "url": "https://rust-lang.org/",
+    "link_count": 35,
+    "nonempty_png": true
+  },
+  {
+    "extent": [
+      1120.0,
+      914.0
+    ],
+    "requests_finished": 8,
+    "resource_failures": 1,
+    "scroll": [
+      0.0,
+      0.0
+    ],
+    "size": [
+      1120,
+      710
+    ],
+    "status": 200,
+    "title": "Example Domains",
+    "url": "https://www.iana.org/help/example-domains",
+    "link_count": 31,
+    "nonempty_png": true
+  },
+  {
+    "extent": [
+      1120.0,
+      4061.0
+    ],
+    "requests_finished": 12,
+    "resource_failures": 2,
+    "scroll": [
+      0.0,
+      0.0
+    ],
+    "size": [
+      1120,
+      710
+    ],
+    "status": 200,
+    "title": "W3C",
+    "url": "https://www.w3.org/",
+    "link_count": 102,
+    "nonempty_png": true
+  },
+  {
+    "extent": [
+      1120.0,
+      41386.0
+    ],
+    "requests_finished": 39,
+    "resource_failures": 0,
+    "scroll": [
+      0.0,
+      0.0
+    ],
+    "size": [
+      1120,
+      710
+    ],
+    "status": 200,
+    "title": "Rust (programming language) - Wikipedia",
+    "url": "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+    "link_count": 2033,
+    "nonempty_png": true
+  }
+]

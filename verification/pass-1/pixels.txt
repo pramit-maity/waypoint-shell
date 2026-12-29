@@ -1,0 +1,10 @@
+PASS assets/logos/w3c-2025/svg/w3c.svg • 3701 pixels differed from the background
+PASS assets/website-2021/svg/avatar.svg • 14400 pixels differed from the background
+PASS assets/website-2021/svg/github.svg • 6379 pixels differed from the background
+PASS assets/website-2021/svg/mastodon.svg • 6803 pixels differed from the background
+PASS assets/website-2021/svg/search.svg • 5880 pixels differed from the background
+PASS cms-uploads/2026-w3c-holiday-card.png • 20400 pixels differed from the background
+PASS cms-uploads/Hero-illustrations/groups-2025.svg • 5720 pixels differed from the background
+PASS cms-uploads/marvin-meyer-SYTO3xs06fU-unsplash.jpg • 20400 pixels differed from the background
+PASS cms-uploads/ryan-quintal-US9Tc9pKNBU-unsplash.jpg • 20400 pixels differed from the background
+PASS /static/fonts/NotoSans-Japanese.fdf96f36f855.ttf • 4378 pixels differed from the fallback text in the Japanese sample
