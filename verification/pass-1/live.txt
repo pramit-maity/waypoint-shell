@@ -1,0 +1,5 @@
+PASS example: 0 resources, 0 failures, 0 resource retries, PNG true
+PASS rust: 13 resources, 0 failures, 0 resource retries, PNG true
+PASS iana: 8 resources, 0 failures, 0 resource retries, PNG true
+PASS w3c: 12 resources, 0 failures, 0 resource retries, PNG true
+PASS wiki: 39 resources, 0 failures, 0 resource retries, PNG true

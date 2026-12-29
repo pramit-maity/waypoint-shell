@@ -1,0 +1,1 @@
+PASS navigation, history, tabs, HTML, graphics, scrolling and link activation
