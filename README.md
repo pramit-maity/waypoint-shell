@@ -40,7 +40,7 @@ The build above also runs the shell tests and the self-test with both workers.
 
 ## Limits in 0.5.0
 
-The window uses English controls and manual downloads capped at 256 MiB. Full form editing, media playback and extensions remain incomplete. The installer has not been exercised on native Windows.
+The window uses English controls and manual downloads capped at 256 MiB. Full form editing, media playback and extensions remain incomplete.
 
 ## Read the code
 
