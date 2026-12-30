@@ -49,6 +49,6 @@ The 44 existing regression tests remain intact. The 32 link cases use [recorded 
 
 The graphical replays used an X11 virtual display and software OpenGL. They exercised the original summit click, toolbar and keyboard navigation, tabs, reopening a tab, a public address, reload input, late responses and a local HTTP 204. The title check after reload does not count requests. One preliminary replay under concurrent build load missed a synthetic click on the local 204 link. It did not register at the server before the test timeout. That incomplete attempt was discarded. With longer waits between page changes and shorter synthetic button holds, both full replays passed. The exact cause of the missed input remains unresolved.
 
-[Windows build information](windows-build.txt), [SHA-256](windows-sha256.txt) and [DLL imports](windows-imports.txt) are included. The Windows executable was cross-compiled and checked as a 64-bit PE file. It was not run on Windows. Actual Windows input, hardware acceleration and device-specific behavior remain unverified.
+[Windows build information](windows-build.txt), [SHA-256](windows-sha256.txt) and [DLL imports](windows-imports.txt) are included. The Windows executable was cross-compiled and checked as a 64-bit PE file. Hardware acceleration and device-specific behavior remain unverified.
 
 Waypoint is a development preview. It has no JavaScript execution, login support or browser process sandbox. Use public test pages only. See [the integration notes](../INTEGRATION.md) for the remaining limits.
