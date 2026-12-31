@@ -1,6 +1,6 @@
 # Integrating Component 9
 
-The controller in [nav.rs](src/nav.rs) has no dependency on a window, network or document object. Waypoint ships with its own preview renderer so the shell works independently. It is a test host for future integration with the earlier Rust modules.
+The controller in [nav.rs](src/nav.rs) has no dependency on a window, network or document object. The GPUI desktop holds a Rustium WebView for each tab. The standalone Session API remains available to other hosts.
 
 ## Navigation contract
 
@@ -38,7 +38,7 @@ fn navigate() -> Result<(), String> {
 | Main request | [Client](src/net.rs) via ureq | Supply a decoded `Source` from Component 1. Preserve the ticket and final URL. |
 | Assets | A bounded `NetProvider` for styles and images | Route requests through the shared browser loader and image decoder. The desktop controls never need the underlying socket. |
 | Document | [Page](src/page.rs) with Blitz, Stylo and Parley | Replace with a bridge to the HTML, CSS, font and layout modules. Provide title, absolute URL, scroll bounds, offsets and hit testing. |
-| Pixels | Vello CPU draws an RGBA buffer. egui displays a texture. | Use the painter and compositor to return premultiplied RGBA8. Keep CSS pixels distinct from the scaled texture. A future shared GPU texture path will need another adapter. |
+| Pixels | Vello CPU draws an RGBA buffer. GPUI presents a Rustium frame. | Use the painter and compositor to return premultiplied RGBA8. Keep CSS pixels distinct from the scaled texture. A future shared GPU texture path will need another adapter. |
 | Input | [Desktop](src/desktop.rs) handles tab and address controls | Feed page input to the compositor. Later DOM event dispatch must be able to cancel a link's default navigation. |
 | Persistence | Memory only | Component 12 can save session entries. Never serialize live tickets or callback handles. |
 
