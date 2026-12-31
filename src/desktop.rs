@@ -1,1200 +1,1903 @@
-use browser_shell::{
-    Result,
-    nav::*,
-    net::{Client, Source, Workers},
-    page::{Page, guarded},
+//! Waypoint's native GPUI shell. Rustium with isolated, opt-in platform views for complex sites.
+use crate::{
+    icons::icon,
+    input::{self, TextInput},
+    profile::{Link, Profile},
+    start::{self, Picture},
 };
-use eframe::egui::{self, *};
-use std::{collections::HashMap, sync::mpsc, time::Duration};
+use browser_shell::{
+    Result as WebResult,
+    nav::{HOME, TAB_LIMIT, allowed},
+    rustium::{Engine, Event, WebView},
+};
+use gpui::{prelude::*, *};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    time::{Duration, Instant},
+};
 use url::Url;
-
-type ResponseMsg = (Ticket, Result<Source>);
-#[derive(Default)]
-struct Surface {
-    page: Option<Page>,
-    image: Option<TextureHandle>,
-    error: Option<String>,
-    draft: String,
-    hover: Option<[f32; 2]>,
-}
-#[derive(Copy, Clone, PartialEq)]
+const BAR: f32 = 96.;
+const INK: u32 = 0xf7f9ff;
+const SUB: u32 = 0xc0cbe1;
+const ACCENTS: [u32; 4] = [0x8ae9dd, 0xc7abff, 0xffb892, 0x9ecbff];
+const MAX_PINS: usize = 10;
+const MAX_SHORTCUTS: usize = 12;
+const PANEL: f32 = 358.;
+type Cx<'a> = Context<'a, Browser>;
+type Button = Stateful<Div>;
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum Panel {
+    Settings,
+    Home,
+    Shield,
     Bookmarks,
     History,
     Downloads,
-    Settings,
+    Shortcut,
+    Gallery,
+    Menu,
+}
+#[derive(Clone, Debug)]
+enum Do {
+    Minimize,
+    Maximize,
+    Exit,
+    New,
+    Close(usize),
+    Activate(usize),
+    Pin(usize),
+    Reopen,
+    Visit(String),
+    Submit,
+    Search,
+    Focus,
+    Back,
+    Next,
+    Reload,
+    Zoom(i32),
+    Bookmark,
+    Private,
+    Panel(Panel),
+    Dismiss,
+    Save,
+    Reveal(PathBuf),
+    ClearDownloads,
+    ClearHistory,
+    Forget(usize),
+    ClearCookies,
+    Toggle(&'static str),
+    Provider(usize),
+    Accent(usize),
+    Scene(usize),
+    Pick,
+    ForgetPhotos,
+    Add,
+    Edit(usize),
+    Remove(usize),
+    PinSite,
+    SaveShortcut,
+    Move(usize),
+    Topic(usize),
+    News(i32),
+    Refresh,
+}
+struct Tab {
+    id: usize,
+    view: WebView,
+    site: Option<crate::native::Site>,
+    forward_site: Option<String>,
+    icon_key: String,
+    favicon: Option<Picture>,
+    pinned: bool,
+    requested: String,
+    error: Option<String>,
+    dirty: bool,
+    zoom: u16,
+    size: [u32; 2],
+    page_image: Option<Picture>,
+}
+impl Tab {
+    fn loading(&self) -> bool {
+        self.site
+            .as_ref()
+            .map_or_else(|| self.view.loading(), |s| s.busy)
+    }
+    fn url(&self) -> String {
+        if let Some(site) = &self.site {
+            return site.url.clone();
+        }
+        if let Some(u) = self.view.pending_url() {
+            return u.to_string();
+        }
+        if self.error.is_some() {
+            return self.requested.clone();
+        }
+        self.view
+            .url()
+            .map(|u| u.as_str().to_owned())
+            .unwrap_or_else(|| self.requested.clone())
+    }
+    fn title(&self) -> String {
+        if self.home() {
+            return "New tab".into();
+        }
+        if self.error.is_some() {
+            return "Page unavailable".into();
+        }
+        if let Some(site) = &self.site {
+            return if site.title.is_empty() {
+                Url::parse(&site.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| "Opening…".into())
+            } else {
+                site.title.clone()
+            };
+        }
+        if self.view.loading() {
+            return "Loading…".into();
+        }
+        self.view
+            .title()
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.url())
+    }
+    fn home(&self) -> bool {
+        self.url() == HOME && self.error.is_none()
+    }
+    fn blocked(&self) -> usize {
+        if self.site.is_some() {
+            return 0;
+        }
+        self.view
+            .page()
+            .map(|p| {
+                p.stats
+                    .reports()
+                    .iter()
+                    .filter(|r| r.error.as_deref() == Some("Blocked by Waypoint"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+enum Message {
+    Wall(u64, WebResult<((Picture, Picture), String)>),
+    Icon(usize, String, Option<Picture>),
+    Feed(u64, WebResult<Vec<Link>>),
+    Download(usize, WebResult<usize>),
 }
 struct Browser {
-    profile: crate::profile::Profile,
+    profile: Profile,
+    engine: Engine,
+    tabs: Vec<Tab>,
+    active: usize,
+    next: usize,
+    closed: Vec<String>,
+    focus: FocusHandle,
+    address: Entity<TextInput>,
+    search: Entity<TextInput>,
+    label: Entity<TextInput>,
+    href: Entity<TextInput>,
+    edit: Option<usize>,
     panel: Option<Panel>,
-    fonts: Option<browser_text::FontBook>,
-    captions: HashMap<TabId, (String, TextureHandle)>,
-    download_url: String,
-    download: Option<mpsc::Receiver<Result<String>>>,
-    completed: Vec<String>,
-    session: Session,
-    views: HashMap<TabId, Surface>,
-    client: Client,
-    workers: Workers,
-    tx: mpsc::Sender<ResponseMsg>,
-    rx: mpsc::Receiver<ResponseMsg>,
-    size: [u32; 2],
-    dpi: f32,
-    focus: bool,
-    ctx: Context,
+    toast: Option<(String, Instant)>,
+    tx: Sender<Message>,
+    rx: Receiver<Message>,
+    wall: Option<(Picture, Picture)>,
+    wall_id: u64,
+    wall_credit: String,
+    stories: Vec<Link>,
+    feed_id: u64,
+    feed_busy: bool,
+    feed_offline: bool,
+    feed_at: Option<Instant>,
+    news_start: usize,
+    downloads: Vec<(PathBuf, String)>,
+    pending: usize,
+    minute: i64,
+    day: i32,
+    hover: String,
+    area: [u32; 2],
 }
-const INK: Color32 = Color32::from_rgb(27, 48, 56);
-const ACTIVE: Color32 = Color32::from_rgb(239, 244, 243);
-const ACCENT: Color32 = Color32::from_rgb(12, 116, 100);
-const MUTED: Color32 = Color32::from_rgb(92, 111, 117);
-fn home() -> Url {
-    Url::parse(HOME).unwrap()
+fn row() -> Div {
+    div().flex().flex_row().items_center()
 }
-fn shorten(s: &str, n: usize) -> String {
-    let mut chars = s.chars();
-    let mut out = chars.by_ref().take(n).collect::<String>();
-    if chars.next().is_some() {
-        out.push('…');
+fn column() -> Div {
+    div().flex().flex_col()
+}
+fn short(s: &str, len: usize) -> String {
+    let mut it = s.chars();
+    let mut a = it.by_ref().take(len).collect::<String>();
+    if it.next().is_some() {
+        a.push('…')
     }
-    out
+    a
+}
+fn field(input: &Entity<TextInput>, t: &str, cx: &mut App) {
+    input.update(cx, |a, c| a.set(t, c))
+}
+fn focus(e: &Entity<TextInput>, w: &mut Window, cx: &mut App) {
+    e.update(cx, |a, c| a.activate(w, c))
+}
+fn content(e: &Entity<TextInput>, cx: &App) -> String {
+    e.read(cx).content.to_string()
+}
+fn area(w: &Window) -> [u32; 2] {
+    let s = w.viewport_size();
+    let width = f32::from(s.width).clamp(1., 4096.) as u32;
+    let h = (f32::from(s.height) - BAR).max(1.) as u32;
+    [width, h.min(8192).min(10_000_000 / width)]
+}
+fn pack_pins(tabs: &mut [Tab], active: usize) -> usize {
+    let keep = tabs[active].id;
+    tabs.sort_by_key(|t| !t.pinned);
+    tabs.iter().position(|t| t.id == keep).unwrap()
 }
 impl Browser {
-    fn new(ctx: &Context, url: Url, private: bool) -> Self {
-        let mut visuals = Visuals::light();
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(225, 235, 232);
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(225, 235, 232);
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(205, 229, 222);
-        visuals.selection.bg_fill = Color32::from_rgb(170, 222, 204);
-        ctx.set_visuals(visuals);
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    fn new(url: Url, private: bool, w: &mut Window, cx: &mut Cx) -> Self {
+        let profile = Profile::new(private);
+        let engine = Engine::new(profile.state.scripts);
         let (tx, rx) = mpsc::channel();
-        let profile = crate::profile::Profile::new(private);
-        let mut client = Client::default();
-        client.javascript = profile.state.scripts;
+        let now = start::clock();
         let mut b = Self {
-            fonts: browser_shell::bridge::fonts().ok(),
-            captions: HashMap::new(),
-            panel: None,
             profile,
-            download_url: String::new(),
-            download: None,
-            completed: vec![],
-            session: Session::default(),
-            views: HashMap::new(),
-            client,
-            workers: Workers::new(3),
+            engine,
+            tabs: vec![],
+            active: 0,
+            next: 0,
+            closed: vec![],
+            focus: cx.focus_handle(),
+            address: TextInput::new("Search or enter address", cx),
+            search: TextInput::new("Search the web or enter an address", cx),
+            label: TextInput::new("Name", cx),
+            href: TextInput::new("https://example.org", cx),
+            edit: None,
+            panel: None,
+            toast: None,
             tx,
             rx,
-            size: [1080, 610],
-            dpi: 1.,
-            focus: false,
-            ctx: ctx.clone(),
+            wall: None,
+            wall_id: 0,
+            wall_credit: String::new(),
+            stories: vec![],
+            feed_id: 0,
+            feed_busy: false,
+            feed_offline: false,
+            feed_at: None,
+            news_start: 0,
+            downloads: vec![],
+            pending: 0,
+            minute: now.unix_timestamp() / 60,
+            day: now.date().to_julian_day(),
+            hover: String::new(),
+            area: area(w),
         };
-        b.open(url, true);
+        if b.profile.private {
+            b.profile.state.news = false;
+            b.profile.state.daily = false;
+        }
+        b.load_wall();
+        for u in b.profile.state.pins.clone() {
+            if Url::parse(&u).is_ok_and(|url| allowed(&url).is_ok()) {
+                b.open(&u, true)
+            }
+        }
+        b.open(url.as_str(), false);
+        b.sync(cx);
+        if b.current().home() {
+            b.feed(false)
+        }
+        b.focus.focus(w, cx);
+        cx.spawn(async move |this, cx| {
+            let mut ms = 16;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ms))
+                    .await;
+                let Ok(delay) = this.update(cx, |b, cx| b.tick(cx)) else {
+                    break;
+                };
+                ms = delay;
+            }
+        })
+        .detach();
         b
     }
-    fn id(&self) -> TabId {
-        self.session.active().unwrap()
-    }
     fn current(&self) -> &Tab {
-        self.session.tab(self.id()).unwrap()
+        &self.tabs[self.active]
     }
-    fn tab(&mut self) -> &mut Tab {
-        self.session.tab_mut(self.id()).unwrap()
+    fn current_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
     }
-    fn view(&mut self) -> &mut Surface {
-        self.views.get_mut(&self.id()).unwrap()
+    fn accent(&self) -> u32 {
+        ACCENTS[self.profile.state.accent]
     }
-    fn open(&mut self, url: Url, focus: bool) {
-        match self.session.new_tab(focus) {
-            Ok(id) => {
-                self.views.insert(id, Surface::default());
-                self.visit(id, url);
+    fn notify(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), Instant::now()))
+    }
+    fn sync(&mut self, cx: &mut Cx) {
+        let url = self.current().url();
+        field(
+            &self.address,
+            if self.current().home() { "" } else { &url },
+            cx,
+        );
+        field(&self.search, "", cx);
+        self.hover.clear();
+    }
+    fn pins(&mut self) {
+        let urls: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| t.pinned)
+            .map(Tab::url)
+            .collect();
+        if self.profile.state.pins != urls {
+            self.profile.state.pins = urls;
+            self.profile.save()
+        }
+    }
+    fn open(&mut self, url: &str, pinned: bool) {
+        if self.tabs.len() >= TAB_LIMIT {
+            self.notify("Close a tab to open another");
+            return;
+        }
+        let Ok(mut view) = self.engine.view(self.area) else {
+            return;
+        };
+        let p = &self.profile.state;
+        view.set_policy(p.scripts, p.block_ads);
+        let zoom = p.zoom;
+        let _ = view.resize(self.area, zoom as f32 / 100.);
+        let site = (p.scripts && p.compatibility && crate::native::supported(url))
+            .then(|| crate::native::Site::new(url));
+        let error = if site.is_some() {
+            None
+        } else {
+            view.navigate(url).err()
+        };
+        self.next += 1;
+        self.tabs.push(Tab {
+            id: self.next,
+            view,
+            pinned,
+            requested: url.into(),
+            dirty: true,
+            error,
+            zoom,
+            size: self.area,
+            page_image: None,
+            site,
+            forward_site: None,
+            icon_key: String::new(),
+            favicon: None,
+        });
+        self.active = self.tabs.len() - 1;
+    }
+    fn drop_page(t: &mut Tab, w: &mut Window) {
+        if let Some(p) = t.page_image.take() {
+            let _ = w.drop_image(p);
+        }
+    }
+    fn load_wall(&mut self) {
+        self.refresh_wall(false)
+    }
+    fn refresh_wall(&mut self, force: bool) {
+        self.wall_id += 1;
+        let (id, tx) = (self.wall_id, self.tx.clone());
+        let p = &self.profile.state;
+        let (daily, private) = (p.daily, self.profile.private);
+        let i = start::scene(p, self.day);
+        let path = i.checked_sub(3).and_then(|k| p.pictures.get(k)).cloned();
+        std::thread::spawn(move || {
+            let result = if daily {
+                crate::online::daily(private, force)
+            } else {
+                start::wallpaper(i, path).map(|wall| (wall, String::new()))
+            };
+            let _ = tx.send(Message::Wall(id, result));
+        });
+    }
+    fn feed(&mut self, force: bool) {
+        if !self.profile.state.news
+            || self.feed_busy
+            || (!force
+                && self
+                    .feed_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1800)))
+        {
+            return;
+        }
+        self.feed_busy = true;
+        self.feed_at = Some(Instant::now());
+        self.feed_id += 1;
+        let (id, tx, topic) = (self.feed_id, self.tx.clone(), self.profile.state.topic);
+        std::thread::spawn(move || {
+            let _ = tx.send(Message::Feed(id, start::headlines(topic)));
+        });
+    }
+    fn tick(&mut self, cx: &mut Cx) -> u64 {
+        let now = start::clock();
+        let minute = now.unix_timestamp() / 60;
+        let mut changed = false;
+        if minute != self.minute {
+            self.minute = minute;
+            changed = true;
+            let d = now.date().to_julian_day();
+            if self.day != d || (self.current().home() && minute.rem_euclid(60) == 0) {
+                self.day = d;
+                if self.profile.state.daily {
+                    self.load_wall()
+                }
             }
-            Err(e) => self.view().error = Some(e),
+            if self.current().home() {
+                self.feed(false)
+            }
+        }
+        while let Ok(m) = self.rx.try_recv() {
+            changed = true;
+            match m {
+                Message::Wall(id, r) if id == self.wall_id => match r {
+                    Ok((pair, credit)) => {
+                        self.wall_credit = credit;
+                        if let Some((a, b)) = self.wall.replace(pair) {
+                            cx.drop_image(a, None);
+                            cx.drop_image(b, None)
+                        }
+                    }
+                    Err(err) => {
+                        self.notify(err);
+                        if start::scene(&self.profile.state, self.day) != 0 {
+                            self.profile.state.daily = false;
+                            self.profile.state.wallpaper = 0;
+                            self.profile.save();
+                            self.load_wall()
+                        }
+                    }
+                },
+                Message::Icon(id, key, picture) => {
+                    if let Some(t) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == id && t.icon_key == key && t.pinned)
+                    {
+                        t.favicon = picture
+                    }
+                }
+                Message::Feed(id, r) if id == self.feed_id => {
+                    self.feed_busy = false;
+                    self.feed_offline = r.is_err();
+                    if let Ok(v) = r {
+                        self.stories = v;
+                        self.news_start = 0;
+                    }
+                }
+                Message::Download(i, r) => {
+                    self.pending = self.pending.saturating_sub(1);
+                    if let Some(item) = self.downloads.get_mut(i) {
+                        item.1 = match r {
+                            Ok(n) => format!("Saved · {} KB", n.div_ceil(1024)),
+                            Err(e) => format!("Failed · {e}"),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut active_changed = false;
+        let mut busy = false;
+        let mut pinned_loaded = false;
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if t.pinned {
+                let key = crate::online::icon_url(&t.url());
+                let addr = key.as_ref().map(Url::as_str).unwrap_or_default();
+                if t.icon_key != addr {
+                    if let Some(old) = t.favicon.take() {
+                        cx.drop_image(old, None)
+                    }
+                    t.icon_key = addr.into();
+                    changed = true;
+                    if let Some(url) = key {
+                        let (tx, id) = (self.tx.clone(), t.id);
+                        std::thread::spawn(move || {
+                            let icon = crate::online::favicon(&url).ok();
+                            let _ = tx.send(Message::Icon(id, url.into(), icon));
+                        });
+                    }
+                }
+            }
+            if let Some(site) = &mut t.site {
+                match site.poll() {
+                    Ok(true) => {
+                        if !site.busy
+                            && let Ok(u) = Url::parse(&site.url)
+                        {
+                            self.profile.record(&u, &site.title, false)
+                        }
+                        t.requested = site.url.clone();
+                        pinned_loaded |= t.pinned;
+                        active_changed |= i == self.active;
+                        changed = true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        t.site = None;
+                        t.error = Some(e);
+                        changed = true
+                    }
+                }
+                continue;
+            }
+            if t.error.is_some()
+                || (!t.view.loading() && (i != self.active || t.home() || !t.view.needs_poll()))
+            {
+                continue;
+            }
+            busy = true;
+            match t.view.poll() {
+                Ok(Event::Loaded) => {
+                    t.requested = t.url();
+                    t.dirty = true;
+                    pinned_loaded |= t.pinned;
+                    if let Some(url) = t.view.url() {
+                        self.profile.record(url, &t.title(), false)
+                    }
+                    if i == self.active {
+                        active_changed = true
+                    }
+                    changed = true;
+                }
+                Ok(Event::DocumentChanged) => {
+                    t.dirty = true;
+                    changed = true;
+                }
+                Ok(Event::Idle) => {
+                    if i == self.active && t.view.needs_frame() {
+                        t.dirty = true;
+                        changed = true;
+                    }
+                }
+                Err(e) => {
+                    t.error = Some(e);
+                    changed = true
+                }
+            }
+        }
+        if pinned_loaded {
+            self.pins()
+        }
+        if active_changed {
+            if self.current().home() {
+                self.feed(false)
+            }
+            self.hover.clear();
+        }
+        if let Some(n) = self.profile.notice.take() {
+            self.notify(n);
+            changed = true
+        }
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|x| x.1.elapsed().as_secs() >= 4)
+        {
+            self.toast = None;
+            changed = true
+        }
+        if changed {
+            cx.notify()
+        }
+        if busy {
+            16
+        } else if self.pending != 0 || self.feed_busy || self.wall.is_none() {
+            75
+        } else {
+            160
         }
     }
-    fn visit(&mut self, id: TabId, u: Url) {
-        match self.session.tab_mut(id).unwrap().visit(u) {
-            Ok(t) => self.issue(t),
-            Err(e) => self.views.get_mut(&id).unwrap().error = Some(e),
+    fn visit(&mut self, s: &str, cx: &mut Cx) {
+        match start::destination(s, self.profile.state.search) {
+            Ok(url) => {
+                let compat = self.profile.state.scripts
+                    && self.profile.state.compatibility
+                    && crate::native::supported(&url);
+                let t = self.current_mut();
+                t.forward_site = None;
+                if compat {
+                    t.view.stop();
+                    t.error = None;
+                    if let Some(site) = &mut t.site {
+                        site.navigate(&url)
+                    } else {
+                        t.site = Some(crate::native::Site::new(&url))
+                    }
+                } else {
+                    t.site = None;
+                    t.error = t.view.navigate(&url).err();
+                }
+                t.requested = url;
+                t.dirty = true;
+                self.sync(cx);
+                self.panel = None;
+                if self.current().home() {
+                    self.feed(false)
+                }
+            }
+            Err(e) => self.notify(e),
         }
     }
-    fn issue(&mut self, t: Ticket) {
-        let id = t.tab;
-        let v = self.views.get_mut(&id).unwrap();
-        v.error = None;
-        v.draft = t.url.to_string();
-        let tab = self.session.tab_mut(id).unwrap();
-        if let Some(p) = v.page.as_mut() {
-            tab.save_scroll(p.offset());
-            if tab.fragment_only(&t) {
-                if let Err(e) = tab.commit(&t, t.url.clone(), p.title.clone()) {
-                    v.error = Some(e);
+    fn save_download(&mut self, link: Option<String>, cx: &mut Cx) {
+        let filename = if link.is_some() {
+            "download.bin"
+        } else {
+            "page.html"
+        };
+        let Ok(url) = Url::parse(&link.unwrap_or_else(|| self.current().url())) else {
+            return;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            self.notify("Open a website before saving");
+            return;
+        }
+        let path = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let chooser = cx.prompt_for_new_path(&path, Some(filename));
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let result = chooser.await;
+            let _ = this.update(cx, |b, cx| {
+                match result {
+                    Ok(Ok(Some(p))) if !p.exists() => {
+                        let id = b.downloads.len();
+                        b.pending += 1;
+                        b.downloads.push((p.clone(), "Saving…".into()));
+                        b.panel = Some(Panel::Downloads);
+                        let tx = b.tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Message::Download(id, engine.download(&url, &p)));
+                        });
+                    }
+                    Ok(Ok(Some(_))) => {
+                        b.notify("Choose a new file name to avoid overwriting a file")
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => b.notify("Could not open the system file picker"),
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+    fn pick(&mut self, cx: &mut Cx) {
+        let chooser = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Choose wallpapers".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = chooser.await;
+            let _ = this.update(cx, |b, cx| {
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        let p = &mut b.profile.state;
+                        let mut first = None;
+                        for path in paths {
+                            let i = if let Some(i) = p.pictures.iter().position(|f| *f == path) {
+                                i
+                            } else if p.pictures.len() < 24 {
+                                p.pictures.push(path);
+                                p.pictures.len() - 1
+                            } else {
+                                break;
+                            };
+                            first.get_or_insert(i + 3);
+                        }
+                        if let Some(i) = first {
+                            p.wallpaper = i;
+                            p.daily = false;
+                            b.profile.save();
+                            b.load_wall()
+                        } else {
+                            b.notify("The wallpaper gallery holds 24 pictures")
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => b.notify("The system file picker is unavailable"),
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+}
+impl Browser {
+    fn shortcuts(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Cx) {
+        use Do::*;
+        let key = &e.keystroke;
+        let m = key.modifiers;
+        let k = key.key.as_str();
+        let action = if m.control || m.platform {
+            match k {
+                "t" if m.shift => Reopen,
+                "t" => New,
+                "w" => Close(self.active),
+                "l" => Focus,
+                "j" => Panel(self::Panel::Downloads),
+                "h" => Panel(self::Panel::History),
+                "d" => Bookmark,
+                "s" => Save,
+                "r" => Reload,
+                "n" if m.shift => Private,
+                "p" if m.shift => Pin(self.active),
+                "," => Panel(self::Panel::Settings),
+                "=" | "+" => Zoom(10),
+                "-" => Zoom(-10),
+                "0" => Zoom(0),
+                "tab" => Activate(
+                    (self.active + if m.shift { self.tabs.len() - 1 } else { 1 }) % self.tabs.len(),
+                ),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => Activate(if k == "9" {
+                    self.tabs.len() - 1
+                } else {
+                    k.parse::<usize>().unwrap() - 1
+                }),
+                _ => return,
+            }
+        } else if m.alt {
+            match k {
+                "left" => Back,
+                "right" => Next,
+                "home" => Visit(HOME.into()),
+                _ => return,
+            }
+        } else {
+            match k {
+                "enter" if self.panel == Some(self::Panel::Shortcut) => SaveShortcut,
+                "enter"
+                    if self.search.read(cx).focus_handle.is_focused(w)
+                        || self.address.read(cx).focus_handle.is_focused(w) =>
+                {
+                    Submit
+                }
+                "escape" if self.panel.is_none() && self.current().loading() => Reload,
+                "escape" => Dismiss,
+                "f5" => Reload,
+                _ if self.panel.is_none() && !self.current().home() && self.focus.is_focused(w) => {
+                    let dy = match k {
+                        "pageup" => -0.88,
+                        "space" if m.shift => -0.88,
+                        "pagedown" | "space" => 0.88,
+                        "home" => -1e7,
+                        "end" => 1e7,
+                        "down" => 0.07,
+                        "up" => -0.07,
+                        _ => return,
+                    };
+                    let delta = self.area[1] as f64 * dy;
+                    let t = self.current_mut();
+                    t.view.scroll(0., delta);
+                    t.dirty = true;
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
-                p.position(
-                    t.url.clone(),
-                    (!t.is_visit()).then(|| tab.current().unwrap().scroll),
-                );
-                self.ctx.request_repaint();
+                _ => return,
+            }
+        };
+        cx.stop_propagation();
+        self.perform(action, w, cx)
+    }
+    fn perform(&mut self, a: Do, w: &mut Window, cx: &mut Cx) {
+        use self::Panel as P;
+        use Do::*;
+        let t = self.active;
+        let url = self.current().url();
+        let title = self.current().title();
+        #[cfg(target_os = "linux")]
+        if matches!(a, Exit) || (matches!(a, Close(0)) && self.tabs.len() == 1) {
+            // Let all child windows detach concurrently before the X11 parent disappears.
+            for site in self.tabs.iter().filter_map(|t| t.site.as_ref()) {
+                site.send("quit");
+            }
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline
+                && self
+                    .tabs
+                    .iter_mut()
+                    .filter_map(|t| t.site.as_mut())
+                    .any(|s| s.running())
+            {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+        match a {
+            Minimize => w.minimize_window(),
+            Maximize => w.zoom_window(),
+            Exit => {
+                w.remove_window();
                 return;
             }
-        }
-        let (client, tx, ctx) = (self.client.clone(), self.tx.clone(), self.ctx.clone());
-        if let Err(e) = self.workers.submit(move || {
-            let result = guarded(|| client.load(&t));
-            if !t.cancelled() {
-                let _ = tx.send((t, result));
-                ctx.request_repaint();
-            }
-        }) {
-            tab.stop();
-            v.error = Some(e);
-        }
-    }
-    fn arrive(&mut self, t: Ticket, result: Result<Source>) {
-        let Some(tab) = self.session.tab_mut(t.tab) else {
-            return;
-        };
-        if !tab.accepts(&t) {
-            return;
-        }
-        let v = self.views.get_mut(&t.tab).unwrap();
-        let result = result.and_then(|source| {
-            let mut page = Page::new(
-                source,
-                self.client.clone(),
-                self.size,
-                (tab.zoom * self.dpi).clamp(0.25, 6.),
-            )?;
-            if let Some(old) = &v.page {
-                tab.save_scroll(old.offset())
-            }
-            tab.commit(&t, page.url.clone(), page.title.clone())?;
-            if !t.is_visit() {
-                page.position(page.url.clone(), Some(tab.current().unwrap().scroll));
-            }
-            self.profile.record(&page.url, &page.title, false);
-            v.draft = page.url.to_string();
-            v.image = None;
-            v.page = Some(page);
-            v.hover = None;
-            v.error = None;
-            Ok(())
-        });
-        if let Err(e) = result {
-            tab.stop();
-            v.error = Some(e);
-        }
-    }
-    fn stop(&mut self) {
-        self.tab().stop();
-        let url = self
-            .current()
-            .current()
-            .map(|e| e.url.to_string())
-            .unwrap_or_default();
-        let v = self.view();
-        v.draft = url;
-        v.error = None;
-        if let Some(p) = &v.page {
-            p.stats.stop();
-        }
-    }
-    fn go(&mut self, n: isize) {
-        if let Some(t) = self.tab().go(n) {
-            self.issue(t);
-        }
-    }
-    fn reload(&mut self) {
-        if self.view().error.is_some() || self.current().current().is_none() {
-            self.submit();
-        } else if let Some(t) = self.tab().reload() {
-            self.issue(t);
-        }
-    }
-    fn submit(&mut self) {
-        let value = self.view().draft.clone();
-        match address(&value) {
-            Ok(u) => self.visit(self.id(), u),
-            Err(e) => self.view().error = Some(e),
-        }
-    }
-    fn close(&mut self, id: TabId) {
-        self.views.remove(&id);
-        self.session.close(id);
-        self.captions.remove(&id);
-        if self.session.active().is_none() {
-            self.open(home(), true);
-        }
-    }
-    fn reopen(&mut self) {
-        if let Some(id) = self.session.reopen() {
-            self.views.insert(id, Surface::default());
-            self.reload_restored();
-        }
-    }
-    fn reload_restored(&mut self) {
-        if let Some(t) = self.tab().reload() {
-            self.issue(t);
-        }
-    }
-    fn zoom(&mut self, by: f32) {
-        let tab = self.tab();
-        tab.zoom = if by == 0. {
-            1.
-        } else {
-            ((tab.zoom * 10.).round() + by).clamp(5., 30.) / 10.
-        };
-    }
-    fn shortcuts(&mut self, ctx: &Context) {
-        let keys = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => Some((*key, *modifiers)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        });
-        for (k, m) in keys {
-            if m.command {
-                match k {
-                    Key::L => self.focus = true,
-                    Key::D => self.bookmark(),
-                    Key::H => self.panel = Some(Panel::History),
-                    Key::J => self.show_downloads(),
-                    Key::N if m.shift => self.private_window(),
-                    Key::T if m.shift => self.reopen(),
-                    Key::T => {
-                        self.open(home(), true);
-                        self.focus = true;
-                    }
-                    Key::W => self.close(self.id()),
-                    Key::R => self.reload(),
-                    Key::Tab => {
-                        let count = self.session.tabs().len();
-                        let step = if m.shift { count - 1 } else { 1 };
-                        let next = (self
-                            .session
-                            .tabs()
-                            .iter()
-                            .position(|t| t.id() == self.id())
-                            .unwrap()
-                            + step)
-                            % count;
-                        self.session.select(self.session.tabs()[next].id());
-                    }
-                    Key::Plus | Key::Equals => self.zoom(1.),
-                    Key::Minus => self.zoom(-1.),
-                    Key::Num0 => self.zoom(0.),
-                    _ => {}
+            New | Reopen => {
+                if self.tabs.len() >= TAB_LIMIT {
+                    self.notify("Close a tab to open another");
+                    cx.notify();
+                    return;
                 }
-            } else if m.alt {
-                match k {
-                    Key::ArrowLeft => self.go(-1),
-                    Key::ArrowRight => self.go(1),
-                    Key::Home => self.visit(self.id(), home()),
-                    _ => {}
-                }
-            } else if k == Key::Escape {
-                if self.current().pending().is_some() {
-                    self.stop()
+                let u = if matches!(a, Reopen) {
+                    self.closed.pop().unwrap_or_else(|| HOME.into())
                 } else {
-                    let s = self
-                        .current()
-                        .current()
-                        .map(|e| e.url.to_string())
-                        .unwrap_or_default();
-                    self.view().draft = s;
-                    self.view().error = None;
-                }
-            } else if k == Key::F5 {
-                self.reload()
-            } else if !ctx.wants_keyboard_input() {
-                let h = match k {
-                    Key::PageDown | Key::Space => 0.88,
-                    Key::PageUp => -0.88,
-                    Key::End => 1e7,
-                    Key::Home => -1e7,
-                    Key::ArrowDown => 0.07,
-                    Key::ArrowUp => -0.07,
-                    _ => 0.,
+                    HOME.into()
                 };
-                if h != 0.
-                    && let Some(p) = &mut self.view().page
-                {
-                    p.scroll(0., h * (p.size()[1] as f64 / p.scale() as f64));
-                }
+                self.open(&u, false);
+                self.panel = None;
+                self.sync(cx);
+                focus(&self.address, w, cx);
             }
-        }
-        if ctx.input(|i| i.pointer.button_clicked(PointerButton::Extra1)) {
-            self.go(-1)
-        }
-        if ctx.input(|i| i.pointer.button_clicked(PointerButton::Extra2)) {
-            self.go(1)
-        }
-    }
-
-    fn tabs(&mut self, ctx: &Context) {
-        TopBottomPanel::top("tabs")
-            .frame(Frame::NONE.fill(INK).inner_margin(Margin {
-                left: 12,
-                right: 12,
-                top: 7,
-                bottom: 0,
-            }))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.;
-                    ui.spacing_mut().interact_size.y = 36.;
-                    let (r, _) = ui.allocate_exact_size(vec2(30., 34.), Sense::hover());
-                    let c = r.center();
-                    let mint = Color32::from_rgb(143, 231, 203);
-                    ui.painter()
-                        .circle_stroke(c, 10., Stroke::new(1.6_f32, mint));
-                    ui.painter().add(Shape::convex_polygon(
-                        vec![
-                            c + vec2(-5., 5.),
-                            c + vec2(-1.5, -2.),
-                            c + vec2(5., -5.),
-                            c + vec2(2., 1.5),
-                        ],
-                        mint,
-                        Stroke::NONE,
-                    ));
-                    let width = ((ui.available_width() - 45.) / self.session.tabs().len() as f32
-                        - 4.)
-                        .clamp(86., 222.);
-                    let mut pick = None;
-                    let mut close = None;
-                    ScrollArea::horizontal()
-                        .max_height(36.)
-                        .max_width((ui.available_width() - 40.).max(100.))
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.set_height(36.);
-                                for tab in self.session.tabs() {
-                                    let active = tab.id() == self.id();
-                                    let (r, _) =
-                                        ui.allocate_exact_size(vec2(width, 36.), Sense::hover());
-                                    let a = ui.interact(
-                                        Rect::from_min_max(r.min, r.max - vec2(27., 0.)),
-                                        Id::new(("pick", tab.id())),
-                                        Sense::click(),
-                                    );
-                                    let x = ui.interact(
-                                        Rect::from_min_size(
-                                            r.right_center() + vec2(-26., -12.),
-                                            vec2(23., 24.),
-                                        ),
-                                        Id::new(("close", tab.id())),
-                                        Sense::click(),
-                                    );
-                                    let fill = if active {
-                                        ACTIVE
-                                    } else if a.hovered() {
-                                        Color32::from_rgb(55, 79, 86)
-                                    } else {
-                                        INK
-                                    };
-                                    ui.painter().rect_filled(
-                                        r,
-                                        CornerRadius {
-                                            nw: 9,
-                                            ne: 9,
-                                            sw: 0,
-                                            se: 0,
-                                        },
-                                        fill,
-                                    );
-                                    let fg = if active { INK } else { ACTIVE };
-                                    ui.painter().circle_filled(
-                                        r.left_center() + vec2(15., 0.),
-                                        4.,
-                                        if tab.pending().is_some() {
-                                            Color32::from_rgb(237, 167, 49)
-                                        } else if active {
-                                            ACCENT
-                                        } else {
-                                            Color32::from_rgb(148, 208, 192)
-                                        },
-                                    );
-                                    let title = tab
-                                        .current()
-                                        .map(|e| e.title.as_str())
-                                        .unwrap_or("New tab");
-                                    let painter = ui
-                                        .painter()
-                                        .with_clip_rect(a.rect.intersect(ui.clip_rect()));
-                                    let origin = r.left_center() + vec2(27., 0.);
-                                    if !self
-                                        .captions
-                                        .get(&tab.id())
-                                        .is_some_and(|(s, _)| s == title)
-                                        && let Some(fonts) = &self.fonts
-                                        && let Ok((w, h, rgba)) =
-                                            browser_shell::bridge::label(fonts, title)
-                                    {
-                                        let texture = ctx.load_texture(
-                                            format!("title-{}", tab.id()),
-                                            ColorImage::from_rgba_unmultiplied([w, h], &rgba),
-                                            TextureOptions::LINEAR,
-                                        );
-                                        self.captions.insert(tab.id(), (title.to_owned(), texture));
-                                    }
-                                    if let Some((s, tex)) =
-                                        self.captions.get(&tab.id()).filter(|(s, _)| s == title)
-                                    {
-                                        let _ = s;
-                                        let size = tex.size_vec2() * 0.5;
-                                        painter.image(
-                                            tex.id(),
-                                            Rect::from_min_size(
-                                                origin - vec2(0., size.y / 2.),
-                                                size,
-                                            ),
-                                            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                                            fg,
-                                        );
-                                    } else {
-                                        painter.text(
-                                            origin,
-                                            Align2::LEFT_CENTER,
-                                            shorten(title, ((width - 48.) / 7.) as usize),
-                                            FontId::proportional(14.),
-                                            fg,
-                                        );
-                                    }
-                                    if x.hovered() {
-                                        ui.painter().circle_filled(
-                                            x.rect.center(),
-                                            10.,
-                                            Color32::from_black_alpha(30),
-                                        );
-                                    }
-                                    cross(ui.painter(), x.rect.center(), 4., fg);
-                                    if a.clicked() {
-                                        pick = Some(tab.id());
-                                    }
-                                    if a.middle_clicked() || x.clicked() {
-                                        close = Some(tab.id());
-                                    }
-                                    a.on_hover_text(title);
-                                    x.on_hover_text("Close tab  Ctrl+W");
-                                }
-                            });
-                        });
-                    if let Some(id) = pick {
-                        self.session.select(id);
-                    }
-                    if let Some(id) = close {
-                        self.close(id);
-                    }
-                    if icon(ui, "plus", "New tab  Ctrl+T", true, true) {
-                        self.open(home(), true);
-                        self.focus = true;
-                    }
-                });
-            });
-    }
-    fn toolbar(&mut self, ctx: &Context) {
-        TopBottomPanel::top("bar")
-            .frame(
-                Frame::NONE
-                    .fill(ACTIVE)
-                    .inner_margin(Margin::symmetric(12, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.;
-                    ui.spacing_mut().button_padding = vec2(7., 5.);
-                    ui.spacing_mut().interact_size.y = 28.;
-                    if icon(
-                        ui,
-                        "left",
-                        "Back  Alt+Left",
-                        self.current().can_back(),
-                        false,
-                    ) {
-                        self.go(-1);
-                    }
-                    if icon(
-                        ui,
-                        "right",
-                        "Forward  Alt+Right",
-                        self.current().can_forward(),
-                        false,
-                    ) {
-                        self.go(1);
-                    }
-                    let pending = self.current().pending().is_some()
-                        || self
-                            .view()
-                            .page
-                            .as_ref()
-                            .is_some_and(|p| p.stats.pending() > 0);
-                    if pending {
-                        if icon(ui, "close", "Stop  Esc", true, false) {
-                            self.stop();
-                        }
-                    } else if icon(ui, "reload", "Reload  Ctrl+R", true, false) {
-                        self.reload();
-                    }
-                    if icon(ui, "home", "Start page  Alt+Home", true, false) {
-                        self.visit(self.id(), home());
-                    }
-                    let width = (ui.available_width() - 255.).max(115.);
-                    let id = Id::new(("address", self.id()));
-                    let mut enter = false;
-                    Frame::NONE
-                        .fill(Color32::WHITE)
-                        .stroke(Stroke::new(
-                            1_f32,
-                            if ctx.memory(|m| m.has_focus(id)) {
-                                ACCENT
-                            } else {
-                                Color32::from_rgb(206, 219, 216)
-                            },
-                        ))
-                        .inner_margin(Margin::symmetric(12, 7))
-                        .corner_radius(16)
-                        .show(ui, |ui| {
-                            let mut out = TextEdit::singleline(&mut self.view().draft)
-                                .id(id)
-                                .font(FontId::proportional(15.))
-                                .hint_text("Enter address or search DuckDuckGo")
-                                .frame(false)
-                                .desired_width(width)
-                                .char_limit(8192)
-                                .show(ui);
-                            if self.focus || out.response.gained_focus() {
-                                self.focus = false;
-                                out.response.request_focus();
-                                use egui::text::{CCursor, CCursorRange};
-                                out.state.cursor.set_char_range(Some(CCursorRange::two(
-                                    CCursor::new(0),
-                                    CCursor::new(self.view().draft.chars().count()),
-                                )));
-                                out.state.store(ctx, id);
-                            }
-                            enter = out.response.lost_focus()
-                                && ui.input(|i| i.key_pressed(Key::Enter));
-                        });
-                    if icon(ui, "right", "Go", true, false) || enter {
-                        self.submit();
-                    }
-                    let saved = self.current().current().is_some_and(|e| {
-                        self.profile
-                            .state
-                            .bookmarks
-                            .iter()
-                            .any(|l| l.url == e.url.as_str())
-                    });
-                    if ui
-                        .button(
-                            RichText::new(if saved { "★" } else { "☆" })
-                                .size(19.)
-                                .color(ACCENT),
-                        )
-                        .on_hover_text("Toggle bookmark  Ctrl+D")
-                        .clicked()
-                    {
-                        self.bookmark()
-                    }
-                    let z = (self.current().zoom * 100.).round() as u32;
-                    ui.menu_button(
-                        RichText::new(format!("Zoom {z}%")).color(INK).size(14.),
-                        |ui| {
-                            if ui.button("Zoom in     Ctrl +").clicked() {
-                                self.zoom(1.)
-                            }
-                            if ui.button("Zoom out   Ctrl −").clicked() {
-                                self.zoom(-1.)
-                            }
-                            if ui.button("Actual size  Ctrl 0").clicked() {
-                                self.zoom(0.);
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Restore closed tab").clicked() {
-                                self.reopen();
-                                ui.close();
-                            }
-                            if ui.button("Field guide").clicked() {
-                                self.open(Url::parse("waypoint://start/guide").unwrap(), true);
-                                ui.close();
-                            }
-                        },
-                    );
-                    if ui
-                        .button(
-                            RichText::new(if self.profile.private {
-                                "Private"
-                            } else {
-                                "Library"
-                            })
-                            .color(INK)
-                            .size(14.),
-                        )
-                        .on_hover_text("Bookmarks, history, downloads and settings")
-                        .clicked()
-                    {
-                        self.panel = if self.panel.is_some() {
-                            None
-                        } else {
-                            Some(Panel::Bookmarks)
-                        };
-                    }
-                });
-            });
-        if let Some(error) = self.view().error.clone() {
-            TopBottomPanel::top("error")
-                .frame(
-                    Frame::NONE
-                        .fill(Color32::from_rgb(255, 241, 221))
-                        .inner_margin(10),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(Color32::from_rgb(130, 49, 21), shorten(&error, 180));
-                        if ui.button("Try again").clicked() {
-                            self.submit();
-                        }
-                        if ui.button("Dismiss").clicked() {
-                            self.stop();
-                        }
-                    });
-                });
-        }
-    }
-    fn content(&mut self, ui: &mut Ui) -> Result<Option<(String, bool, bool)>> {
-        let rect = ui.max_rect();
-        let dims = rect.size().max(vec2(1., 1.));
-        let dpi = ui
-            .ctx()
-            .pixels_per_point()
-            .min(8192. / dims.max_elem())
-            .min((9_600_000. / (dims.x * dims.y)).sqrt());
-        let size = [
-            (dims.x * dpi).round().max(1.) as u32,
-            (dims.y * dpi).round().max(1.) as u32,
-        ];
-        self.size = size;
-        self.dpi = dpi;
-        let scale = (self.current().zoom * dpi).clamp(0.25, 6.);
-        let t = self.id();
-        let busy = self.current().pending().is_some();
-        let client = self.client.clone();
-        let v = self.view();
-        let Some(page) = v.page.as_mut() else {
-            ui.centered_and_justified(|ui| {
-                if busy {
-                    ui.spinner();
+            Close(i) if i < self.tabs.len() => {
+                let mut tab = self.tabs.remove(i);
+                self.closed.push(tab.url());
+                if self.closed.len() > 20 {
+                    self.closed.remove(0);
+                }
+                Self::drop_page(&mut tab, w);
+                self.pins();
+                if self.tabs.is_empty() {
+                    w.remove_window();
+                    return;
+                }
+                self.active = if i < t {
+                    t - 1
                 } else {
-                    ui.label("Enter a website address above");
+                    t.min(self.tabs.len() - 1)
+                };
+                self.panel = None;
+                self.sync(cx);
+                self.focus.focus(w, cx)
+            }
+            Activate(i) if i < self.tabs.len() => {
+                self.active = i;
+                self.panel = None;
+                self.sync(cx);
+                self.focus.focus(w, cx)
+            }
+            Pin(i) if i < self.tabs.len() => {
+                if !self.tabs[i].pinned && self.tabs.iter().filter(|t| t.pinned).count() >= MAX_PINS
+                {
+                    self.notify("Up to ten pinned tabs")
+                } else {
+                    self.tabs[i].pinned = !self.tabs[i].pinned;
+                    let pin = self.tabs[i].pinned;
+                    if !pin {
+                        self.tabs[i].icon_key.clear();
+                        if let Some(p) = self.tabs[i].favicon.take() {
+                            let _ = w.drop_image(p);
+                        }
+                    }
+                    self.active = pack_pins(&mut self.tabs, t);
+                    self.pins();
+                    self.panel = None;
+                    self.notify(if pin { "Tab pinned" } else { "Tab unpinned" })
                 }
-            });
-            return Ok(None);
-        };
-        let changed = if !busy { page.pump(client)? } else { false };
-        if page.live.as_ref().is_some_and(|l| l.waiting()) {
-            ui.ctx().request_repaint_after(Duration::from_millis(50))
-        }
-        page.resize(size, scale)?;
-        let r = ui.allocate_rect(rect, Sense::click_and_drag());
-        let mouse = r
-            .hover_pos()
-            .map(|p| [(p.x - rect.min.x) * dpi, (p.y - rect.min.y) * dpi]);
-        let mut hover = None;
-        if mouse != v.hover {
-            page.hover(mouse);
-            v.hover = mouse;
-        }
-        if r.hovered() {
-            let (d, m) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers));
-            if d != Vec2::ZERO && !m.command {
-                page.scroll(
-                    -d.x as f64 * f64::from(dpi / scale),
-                    -d.y as f64 * f64::from(dpi / scale),
-                );
             }
-            hover = mouse.and_then(|p| page.link_at(p));
-        }
-        if r.dragged() {
-            let d = r.drag_delta() * dpi / scale;
-            page.scroll(-d.x as f64, -d.y as f64);
-        }
-        if page.needs_update() || v.image.is_none() {
-            let pixels = page.pixels()?;
-            let img =
-                ColorImage::from_rgba_premultiplied([size[0] as usize, size[1] as usize], &pixels);
-            if let Some(tex) = v.image.as_mut() {
-                tex.set(img, TextureOptions::LINEAR);
-            } else {
-                v.image = Some(ui.ctx().load_texture(
-                    format!("tab-{t}"),
-                    img,
-                    TextureOptions::LINEAR,
-                ));
+            Visit(u) => {
+                self.visit(&u, cx);
+                self.focus.focus(w, cx)
             }
-        }
-        if let Some(tex) = &v.image {
-            ui.painter().image(
-                tex.id(),
-                rect,
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                Color32::WHITE,
-            );
-        }
-        if page.stats.pending() > 0 || page.needs_update() {
-            ui.ctx().request_repaint_after(Duration::from_millis(24));
-        }
-        let mut action = None;
-        let mut download = None;
-        if !busy
-            && hover.is_none()
-            && r.clicked()
-            && let Some(selector) = mouse.and_then(|p| page.action_at(p))
-            && let Some(live) = page.live.as_mut()
-        {
-            if let Err(e) = live.trigger(Some(selector)) {
-                page.script_note = Some(e)
+            Focus => {
+                self.panel = None;
+                focus(&self.address, w, cx)
             }
-            ui.ctx().request_repaint();
-        }
-
-        if let Some(link) = hover {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            if r.secondary_clicked()
-                && (link.href.starts_with("http://") || link.href.starts_with("https://"))
-            {
-                download = Some(link.href.clone())
-            }
-
-            let p = rect.left_bottom() + vec2(0., -26.);
-            let text = shorten(&link.href, (rect.width() / 7.5) as usize);
-            let g = ui
-                .painter()
-                .layout_no_wrap(text, FontId::proportional(13.), Color32::WHITE);
-            ui.painter()
-                .rect_filled(Rect::from_min_size(p, g.size() + vec2(20., 11.)), 4, INK);
-            ui.painter().galley(p + vec2(9., 5.), g, Color32::WHITE);
-            if !busy && (r.clicked() || r.middle_clicked()) {
-                let background = ui.input(|i| i.modifiers.command) || r.middle_clicked();
-                action = Some((link.href, background || link.new_tab, !background));
-            }
-        }
-        let h = page.extent()[1] * scale / dpi;
-        if h > rect.height() + 2. {
-            let len = (rect.height().powi(2) / h).max(26.).min(rect.height());
-            let y = (page.offset()[1] as f32 * scale / dpi / (h - rect.height())).clamp(0., 1.)
-                * (rect.height() - len);
-            let track =
-                Rect::from_min_size(rect.right_top() + vec2(-11., 0.), vec2(11., rect.height()));
-            let scroll = ui.interact(track, Id::new(("scroll", t)), Sense::click_and_drag());
-            ui.painter().rect_filled(
-                Rect::from_min_size(track.min + vec2(2., y), vec2(6., len)),
-                4,
-                Color32::from_black_alpha(if scroll.hovered() { 155 } else { 75 }),
-            );
-            if (scroll.clicked() || scroll.dragged())
-                && let Some(p) = scroll.interact_pointer_pos()
-            {
-                let f =
-                    ((p.y - rect.top() - len / 2.) / (rect.height() - len).max(1.)).clamp(0., 1.);
-                page.scroll(
-                    0.,
-                    f64::from(f * (h - rect.height()) * dpi / scale) - page.offset()[1],
-                );
-                ui.ctx().request_repaint();
-            }
-        }
-        let xy = page.offset();
-        let changed = changed.then(|| page.title.clone());
-        if let Some(title) = changed {
-            self.tab().update_title(title)
-        }
-        if let Some(href) = download {
-            self.download_url = href;
-            self.panel = Some(Panel::Downloads)
-        }
-        self.tab().save_scroll(xy);
-        Ok(action)
-    }
-}
-fn cross(p: &Painter, c: Pos2, r: f32, color: Color32) {
-    for x in [-r, r] {
-        p.line_segment(
-            [c - vec2(x, r), c + vec2(x, r)],
-            Stroke::new(1.5_f32, color),
-        );
-    }
-}
-fn icon(ui: &mut Ui, kind: &str, tip: &str, enabled: bool, dark: bool) -> bool {
-    let (rect, r) = ui.allocate_exact_size(
-        vec2(30., 31.),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let p = ui.painter();
-    let c = rect.center();
-    if enabled && r.hovered() {
-        p.rect_filled(
-            rect,
-            8,
-            if dark {
-                Color32::from_white_alpha(32)
-            } else {
-                Color32::from_black_alpha(17)
-            },
-        );
-    }
-    let fg = if !enabled {
-        Color32::from_gray(168)
-    } else if dark {
-        ACTIVE
-    } else {
-        INK
-    };
-    let s = Stroke::new(1.8_f32, fg);
-    let line = |x: f32, y: f32, a: f32, b: f32| {
-        p.line_segment([c + vec2(x, y), c + vec2(a, b)], s);
-    };
-    match kind {
-        "close" => cross(p, c, 5.5, fg),
-        "plus" => {
-            line(0., -6., 0., 6.);
-            line(-6., 0., 6., 0.);
-        }
-        "home" => {
-            line(-8., 0., 0., -7.);
-            line(0., -7., 8., 0.);
-            line(-5.5, -1., -5.5, 6.);
-            line(5.5, -1., 5.5, 6.);
-            line(-5.5, 6., 5.5, 6.);
-        }
-        "reload" => {
-            let v = (0..23)
-                .map(|i| c + Vec2::angled(0.2 + i as f32 * 0.244) * 7.)
-                .collect();
-            p.add(Shape::line(v, s));
-            line(6., -9., 6., -4.);
-            line(6., -4., 1., -4.);
-        }
-        _ => {
-            let d = if kind == "left" { -1. } else { 1. };
-            line(-7., 0., 7., 0.);
-            line(7. * d, 0., d, -6.);
-            line(7. * d, 0., d, 6.);
-        }
-    }
-    r.on_hover_text(tip).clicked() && enabled
-}
-impl eframe::App for Browser {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        while let Ok((t, result)) = self.rx.try_recv() {
-            self.arrive(t, result);
-        }
-        self.shortcuts(ctx);
-        self.tabs(ctx);
-        self.toolbar(ctx);
-        self.sidebar(ctx);
-        let id = self.id();
-        let title = self
-            .current()
-            .current()
-            .map(|e| e.title.as_str())
-            .unwrap_or("New tab");
-        ctx.send_viewport_cmd(ViewportCommand::Title(format!(
-            "{title}  —  Waypoint{}",
-            if self.profile.private {
-                "  •  Private"
-            } else {
-                ""
-            }
-        )));
-        TopBottomPanel::bottom("status")
-            .frame(
-                Frame::NONE
-                    .fill(ACTIVE)
-                    .inner_margin(Margin::symmetric(16, 5)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let label = if self.current().pending().is_some() {
-                        ctx.request_repaint_after(Duration::from_millis(80));
-                        "Loading page…".into()
-                    } else if let Some(p) = &self.views[&id].page {
-                        if p.url.scheme() == "waypoint" {
-                            "Local page".into()
-                        } else {
-                            format!(
-                                "{}  ·  {}  ·  {}",
-                                p.url.scheme().to_uppercase(),
-                                p.status,
-                                p.url.host_str().unwrap_or("")
-                            )
-                        }
+            Submit | Search => {
+                let s = content(
+                    if matches!(a, Search) || self.search.read(cx).focus_handle.is_focused(w) {
+                        &self.search
                     } else {
-                        "Ready".into()
+                        &self.address
+                    },
+                    cx,
+                );
+                if !s.trim().is_empty() {
+                    self.visit(&s, cx);
+                    self.focus.focus(w, cx)
+                }
+            }
+            Back | Next | Reload => {
+                let tab = self.current_mut();
+                if let Some(site) = &tab.site {
+                    if matches!(a, Back) && !site.back {
+                        tab.forward_site = Some(site.url.clone());
+                        tab.site = None;
+                        tab.error = None;
+                        if tab.view.url().is_none() {
+                            tab.error = tab.view.navigate(HOME).err()
+                        }
+                        tab.requested = tab
+                            .view
+                            .url()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| HOME.into());
+                        tab.dirty = true;
+                    } else {
+                        site.send(match a {
+                            Back => "back",
+                            Next => "next",
+                            _ if site.busy => "stop",
+                            _ => "reload",
+                        })
+                    }
+                } else if matches!(a, Next) && tab.forward_site.is_some() {
+                    let dest = tab.forward_site.take().unwrap();
+                    self.visit(&dest, cx)
+                } else if matches!(a, Reload) && tab.view.loading() {
+                    tab.view.stop();
+                    tab.requested = tab
+                        .view
+                        .url()
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| HOME.into());
+                } else if matches!(a, Reload) && tab.error.is_some() {
+                    self.visit(&url, cx)
+                } else if matches!(a, Reload) && tab.home() {
+                    if self.profile.state.daily {
+                        self.refresh_wall(true)
+                    }
+                    self.feed(true)
+                } else {
+                    tab.error = None;
+                    tab.dirty = true;
+                    let r = match a {
+                        Back => tab.view.back(),
+                        Next => tab.view.forward(),
+                        _ => tab.view.reload(),
                     };
-                    ui.label(RichText::new(shorten(&label, 55)).color(MUTED).size(12.));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut status = if self.profile.private {
-                            "Private window"
-                        } else {
-                            "Waypoint   /   0.5.0"
-                        }
-                        .to_string();
-                        if let Some(p) = &self.views[&id].page {
-                            if let Some(msg) = &p.script_note {
-                                status = shorten(msg, 56)
-                            } else if let Some(live) = &p.live {
-                                status = format!("JavaScript   ·   {} errors", live.errors)
-                            }
-                            if p.stats.pending() > 0 {
-                                status = format!("{} resources pending", p.stats.pending());
-                            } else if p.stats.failed() > 0 {
-                                status = format!("{} resources skipped", p.stats.failed());
-                            }
-                        }
-                        ui.label(RichText::new(status).color(MUTED).size(12.));
-                    });
-                });
-            });
-        let res = CentralPanel::default()
-            .frame(Frame::NONE.fill(Color32::WHITE))
-            .show(ctx, |ui| guarded(|| self.content(ui)))
-            .inner;
-        match res {
-            Ok(Some((s, new, focus))) => {
-                if let Ok(u) = Url::parse(&s) {
-                    if new {
-                        self.open(u, focus)
-                    } else {
-                        self.visit(id, u)
+                    if let Some(u) = tab.view.pending_url() {
+                        tab.requested = u.to_string()
+                    }
+                    if let Err(e) = r {
+                        self.notify(e)
                     }
                 }
+                self.focus.focus(w, cx);
+                self.panel = None;
+                self.sync(cx)
             }
-            Err(e) => {
-                let v = self.view();
-                v.error = Some(e);
-                v.page = None;
-                v.image = None;
+            Zoom(by) => {
+                let z = if by == 0 {
+                    100
+                } else {
+                    (self.current().zoom as i32 + by).clamp(50, 200) as u16
+                };
+                self.profile.state.zoom = z;
+                self.profile.save();
+                self.current_mut().zoom = z;
+                self.current_mut().dirty = true;
+                self.current_mut().size = [0, 0];
             }
+            Bookmark => {
+                if let Ok(u) = Url::parse(&url) {
+                    let exists = self.profile.state.bookmarks.iter().any(|v| v.url == url);
+                    self.profile.record(&u, &title, true);
+                    self.notify(if exists {
+                        "Bookmark removed"
+                    } else {
+                        "Page bookmarked"
+                    })
+                }
+            }
+            Private => {
+                if let Err(e) = std::env::current_exe()
+                    .and_then(|exe| std::process::Command::new(exe).arg("--private").spawn())
+                {
+                    self.notify(e.to_string())
+                }
+                self.panel = None
+            }
+            Panel(p) => {
+                self.panel = if self.panel == Some(p) { None } else { Some(p) };
+                self.focus.focus(w, cx)
+            }
+            Dismiss => {
+                self.panel = None;
+                self.toast = None;
+                self.focus.focus(w, cx);
+                self.sync(cx)
+            }
+            ClearHistory => {
+                self.profile.state.history.clear();
+                self.profile.save();
+                self.closed.clear();
+                self.notify("History cleared")
+            }
+            ClearCookies => {
+                self.engine.clear_session();
+                self.notify("Session cleared")
+            }
+            Forget(i) if i < self.profile.state.bookmarks.len() => {
+                self.profile.state.bookmarks.remove(i);
+                self.profile.save()
+            }
+            Save => self.save_download(None, cx),
+            Reveal(p) => cx.reveal_path(&p),
+            ClearDownloads => {
+                if self.pending == 0 {
+                    self.downloads.clear()
+                } else {
+                    self.notify("Wait for active downloads")
+                }
+            }
+            Toggle(key) => {
+                let p = &mut self.profile.state;
+                let v = match key {
+                    "block" => &mut p.block_ads,
+                    "compat" => &mut p.compatibility,
+                    "scripts" => &mut p.scripts,
+                    "history" => &mut p.keep_history,
+                    "daily" => &mut p.daily,
+                    "clock" => &mut p.show_clock,
+                    "24" => &mut p.clock_24,
+                    "news" => &mut p.news,
+                    "shortcuts" => &mut p.show_shortcuts,
+                    "glass" => &mut p.glass,
+                    _ => return,
+                };
+                *v = !*v;
+                if matches!(key, "scripts" | "block") {
+                    for tab in &mut self.tabs {
+                        tab.view.set_policy(p.scripts, p.block_ads)
+                    }
+                    self.notify(
+                        "Settings applied to new page loads. Reload open pages to update them.",
+                    )
+                }
+                let p = &self.profile.state;
+                if matches!(key, "compat" | "scripts") {
+                    for t in &mut self.tabs {
+                        t.forward_site = None;
+                        let u = t.url();
+                        if t.site.is_some() && !(p.compatibility && p.scripts) {
+                            t.site = None;
+                            t.requested = u.clone();
+                            t.error = t.view.navigate(&u).err();
+                            t.dirty = true;
+                        } else if t.site.is_none()
+                            && p.compatibility
+                            && p.scripts
+                            && crate::native::supported(&u)
+                        {
+                            t.view.stop();
+                            t.error = None;
+                            t.site = Some(crate::native::Site::new(&u));
+                        }
+                    }
+                }
+                if key == "daily" {
+                    self.load_wall()
+                }
+                if key == "news" {
+                    self.feed_id += 1;
+                    self.feed_busy = false;
+                    self.stories.clear();
+                    self.feed_at = None;
+                    self.news_start = 0;
+                    if self.current().home() {
+                        self.feed(true)
+                    }
+                }
+                self.profile.save()
+            }
+            Provider(i) => {
+                self.profile.state.search = i;
+                self.profile.save()
+            }
+            Accent(i) => {
+                self.profile.state.accent = i;
+                self.profile.save()
+            }
+            Scene(i) => {
+                self.profile.state.wallpaper = i;
+                self.profile.state.daily = false;
+                self.profile.save();
+                self.load_wall()
+            }
+            Pick => self.pick(cx),
+            ForgetPhotos => {
+                self.profile.state.pictures.clear();
+                self.profile.state.wallpaper = 0;
+                self.profile.state.daily = false;
+                self.profile.save();
+                self.load_wall()
+            }
+            Add | Edit(_) | PinSite => {
+                let mut target = None;
+                let mut link = Link {
+                    title: String::new(),
+                    url: String::new(),
+                };
+                if let Edit(i) = a {
+                    if i >= self.profile.state.shortcuts.len() {
+                        return;
+                    }
+                    target = Some(i);
+                    link = self.profile.state.shortcuts[i].clone()
+                }
+                if matches!(a, PinSite) {
+                    link = Link { url, title }
+                }
+                if target.is_none() && self.profile.state.shortcuts.len() >= MAX_SHORTCUTS {
+                    self.notify("Remove a shortcut before adding another")
+                } else {
+                    self.edit = target;
+                    self.panel = Some(P::Shortcut);
+                    field(&self.label, &link.title, cx);
+                    field(&self.href, &link.url, cx);
+                    focus(&self.label, w, cx)
+                }
+            }
+            SaveShortcut => {
+                match start::shortcut(&content(&self.label, cx), &content(&self.href, cx)) {
+                    Ok(link) => {
+                        let v = &mut self.profile.state.shortcuts;
+                        if v.iter()
+                            .enumerate()
+                            .any(|(i, l)| l.url == link.url && Some(i) != self.edit)
+                        {
+                            self.notify("This shortcut is already pinned")
+                        } else {
+                            if let Some(i) = self.edit.take() {
+                                v[i] = link
+                            } else {
+                                v.push(link)
+                            }
+                            self.profile.state.show_shortcuts = true;
+                            self.profile.save();
+                            self.panel = None;
+                            self.focus.focus(w, cx);
+                            self.notify("Saved to your homepage")
+                        }
+                    }
+                    Err(e) => self.notify(e),
+                }
+            }
+            Remove(i) if i < self.profile.state.shortcuts.len() => {
+                self.profile.state.shortcuts.remove(i);
+                self.profile.save();
+                self.panel = Some(P::Home)
+            }
+            Move(i) if i > 0 && i < self.profile.state.shortcuts.len() => {
+                self.profile.state.shortcuts.swap(i, i - 1);
+                self.profile.save()
+            }
+            Topic(i) => {
+                if self.profile.state.topic == i {
+                    return;
+                }
+                self.profile.state.topic = i;
+                self.profile.save();
+                self.news_start = 0;
+                self.feed_busy = false;
+                self.stories.clear();
+                self.feed(true)
+            }
+            News(offset) if !self.stories.is_empty() => {
+                self.news_start =
+                    (self.news_start as i32 + offset).rem_euclid(self.stories.len() as i32) as usize
+            }
+            Refresh => self.feed(true),
             _ => {}
         }
-        let zoom = ctx.input(|i| i.zoom_delta());
-        if zoom != 1. {
-            self.zoom(if zoom > 1. { 1. } else { -1. });
-            ctx.request_repaint();
+        if self.current().home() {
+            self.feed(false)
         }
+        cx.notify()
     }
 }
-pub fn launch(url: Url, private: bool) -> Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_icon(IconData {
-                rgba: include_bytes!("../../../installer/icon.rgba").to_vec(),
-                width: 64,
-                height: 64,
+pub fn launch(url: Url, private: bool) -> WebResult<()> {
+    let err = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let out = err.clone();
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx: &mut App| {
+            input::bind(cx);
+            let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+            let opening = cx.open_window(
+                WindowOptions {
+                    titlebar: None,
+                    window_decorations: Some(WindowDecorations::Client),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(600.), px(450.))),
+                    app_id: Some("waypoint-browser".into()),
+                    ..Default::default()
+                },
+                move |w, cx| {
+                    w.set_window_title("Waypoint");
+                    cx.new(|cx| Browser::new(url, private, w, cx))
+                },
+            );
+            cx.spawn(async move |cx| match opening.await {
+                Ok(_) => cx.update(|cx| cx.activate(true)),
+                Err(e) => {
+                    *out.borrow_mut() = Some(format!("Cannot open Waypoint: {e}"));
+                    cx.update(|cx| cx.quit())
+                }
             })
-            .with_inner_size([1160., 808.])
-            .with_min_inner_size([600., 390.]),
-        event_loop_builder: Some(Box::new(|builder| {
-            #[cfg(target_os = "linux")]
-            {
-                use winit::platform::x11::EventLoopBuilderExtX11;
-                builder.with_any_thread(true);
-            }
-            #[cfg(windows)]
-            {
-                use winit::platform::windows::EventLoopBuilderExtWindows;
-                builder.with_any_thread(true);
-            }
-        })),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Waypoint",
-        options,
-        Box::new(|cc| Ok(Box::new(Browser::new(&cc.egui_ctx, url, private)))),
-    )
-    .map_err(|e| e.to_string())
-}
-
-impl Browser {
-    fn bookmark(&mut self) {
-        if let Some(e) = self.current().current().cloned() {
-            self.profile.record(&e.url, &e.title, true)
-        }
-    }
-    fn private_window(&mut self) {
-        if let Err(e) = std::env::current_exe()
-            .and_then(|p| std::process::Command::new(p).arg("--private").spawn())
-        {
-            self.view().error = Some(e.to_string())
-        }
-    }
-    fn show_downloads(&mut self) {
-        self.panel = Some(Panel::Downloads);
-        self.download_url = self
-            .current()
-            .current()
-            .filter(|e| matches!(e.url.scheme(), "https" | "http"))
-            .map(|e| e.url.to_string())
-            .unwrap_or_default();
-    }
-    fn save_link(&mut self) {
-        let Ok(url) = Url::parse(self.download_url.trim()) else {
-            return;
-        };
-        if allowed(&url).is_err() || !matches!(url.scheme(), "https" | "http") {
-            return;
-        }
-        #[cfg(windows)]
-        let path = {
-            let Some(p) = rfd::FileDialog::new()
-                .set_title("Save a new file")
-                .set_file_name("download.bin")
-                .save_file()
-            else {
-                return;
-            };
-            p
-        };
-        #[cfg(not(windows))]
-        let path = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default()
-            .join("Downloads")
-            .join(format!(
-                "waypoint-{}.bin",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-            ));
-        let (tx, rx) = mpsc::channel();
-        let (c, ctx) = (self.client.clone(), self.ctx.clone());
-        if let Err(e) = self.workers.submit(move || {
-            let result = c
-                .download(&url, &path)
-                .map(|bytes| format!("Saved {bytes} bytes to {}", path.display()));
-            let _ = tx.send(result);
-            ctx.request_repaint()
-        }) {
-            self.view().error = Some(e)
-        } else {
-            self.download = Some(rx)
-        }
-    }
-    fn sidebar(&mut self, ctx: &Context) {
-        if let Some(rx) = &self.download {
-            match rx.try_recv() {
-                Ok(r) => {
-                    self.completed
-                        .insert(0, r.unwrap_or_else(|e| format!("Failed • {e}")));
-                    self.completed.truncate(30);
-                    self.download = None
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.download = None;
-                    self.completed.insert(0, "Download stopped".into())
-                }
-                Err(_) => ctx.request_repaint_after(Duration::from_millis(200)),
-            }
-        }
-        if let Some(msg) = self.profile.notice.clone() {
-            TopBottomPanel::top("notice").show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(msg);
-                    if ui.button("Dismiss").clicked() {
-                        self.profile.notice = None
-                    }
-                });
-            });
-        }
-        let Some(mut panel) = self.panel else { return };
-        let (mut close, mut visit) = (false, None);
-        SidePanel::right("library").resizable(false).exact_width(308.).frame(Frame::NONE.fill(Color32::from_rgb(246,249,248)).inner_margin(16)).show(ctx,|ui|{
-            ui.spacing_mut().item_spacing.y=9.;
-            ui.horizontal(|ui|{
-                ui.heading(RichText::new(if self.profile.private{"Private window"}else{"Library"}).color(INK));
-                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{close=ui.button("Close").clicked()});
-            });
-            ui.horizontal_wrapped(|ui|{
-                for (v,title) in [(Panel::Bookmarks,"Bookmarks"),(Panel::History,"History"),(Panel::Downloads,"Downloads"),(Panel::Settings,"Settings")]{
-                    ui.selectable_value(&mut panel,v,title);
-                }
-            });
-            ui.separator();
-            ScrollArea::vertical().id_salt(panel as u8).show(ui,|ui|match panel{
-                Panel::Bookmarks|Panel::History=>{
-                    let marks=panel==Panel::Bookmarks;
-                    if marks && ui.button("Bookmark this page     Ctrl+D").clicked(){self.bookmark()}
-                    let list=if marks{&mut self.profile.state.bookmarks}else{&mut self.profile.state.history};
-                    let mut remove=None;
-                    if list.is_empty(){ui.label(if marks{"Your saved pages will appear here."}else if self.profile.private{"Private windows do not record history."}else{"No recent pages."});}
-                    else if !marks && ui.button("Clear history").clicked(){remove=Some(usize::MAX)}
-                    for (index,item) in list.iter().enumerate(){
-                        ui.horizontal(|ui|{
-                            if ui.add_sized([224.,26.],egui::Button::new(RichText::new(shorten(&item.title,31)).color(ACCENT)).frame(false)).on_hover_text(&item.url).clicked(){
-                                visit=Url::parse(&item.url).ok().filter(|u|allowed(u).is_ok());
-                            }
-                            if ui.small_button("×").on_hover_text("Remove").clicked(){remove=Some(index)}
-                        });
-                        ui.small(shorten(&item.url,43));
-                        ui.separator();
-                    }
-                    if let Some(i)=remove{
-                        if i==usize::MAX{list.clear()}else{list.remove(i);}
-                        self.profile.save()
-                    }
-                },
-                Panel::Downloads=>{
-                    ui.label("Paste a file URL or right-click a link.");
-                    ui.add(TextEdit::singleline(&mut self.download_url).desired_width(265.).char_limit(8192).hint_text("https://"));
-                    ui.small("Save only trusted files. Choose a new filename. Existing files stay untouched.");
-                    let valid=Url::parse(self.download_url.trim()).is_ok_and(|u|allowed(&u).is_ok()&&matches!(u.scheme(),"http"|"https"));
-                    if ui.add_enabled(self.download.is_none()&&valid,egui::Button::new("Save file…")).clicked(){self.save_link()}
-                    if self.download.is_some(){ui.spinner();ui.label("Downloading…");}
-                    ui.separator();
-                    ui.strong("This window");
-                    for text in &self.completed{ui.label(text);ui.separator();}
-                },
-                Panel::Settings=>{
-                    ui.strong("Browsing");
-                    let mut changed=ui.checkbox(&mut self.profile.state.scripts,"Run JavaScript on new pages").changed();
-                    if !self.profile.private{changed|=ui.checkbox(&mut self.profile.state.keep_history,"Remember pages visited").changed()}
-                    if changed{self.client.javascript=self.profile.state.scripts;self.profile.save()}
-                    if ui.button("New private window    Ctrl+Shift+N").clicked(){self.private_window()}
-                    ui.small("Private windows forget their bookmarks and navigation data when closed. Saved files remain on disk.");
-                    if ui.button("Clear session cookies and cache").clicked(){self.client.clear_session()}
-                    ui.separator();
-                    ui.strong("Waypoint 0.5.0  •  Experimental");
-                    ui.label("Use public test pages only. Avoid passwords, payments and private information.");
-                    if let Some(p)=&self.views[&self.id()].page{
-                        ui.small(format!("{} DOM nodes   ·   {} inline CSS rules",p.nodes,p.rules));
-                    }
-                    if ui.button("Open field guide").clicked(){visit=Url::parse("waypoint://start/guide").ok()}
-                }
-            });
+            .detach();
         });
-        self.panel = (!close && visit.is_none()).then_some(panel);
-        if let Some(url) = visit {
-            self.visit(self.id(), url)
+    let result = err.borrow_mut().take();
+    result.map_or(Ok(()), Err)
+}
+struct Hint(String);
+impl Render for Hint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(rgb(0x162039))
+            .text_color(rgb(INK))
+            .text_size(px(12.))
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .shadow_md()
+            .child(self.0.clone())
+    }
+}
+fn action(id: impl Into<ElementId>, a: Do, cx: &Cx) -> Button {
+    row()
+        .id(id)
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.79))
+        .on_click(cx.listener(move |this, _, w, cx| {
+            cx.stop_propagation();
+            this.perform(a.clone(), w, cx)
+        }))
+}
+fn tip(b: Button, t: &str) -> Button {
+    let t = t.to_owned();
+    b.tooltip(move |_, cx| cx.new(|_| Hint(t.clone())).into())
+}
+fn tool(id: &'static str, name: &str, label: &str, a: Do, c: u32, cx: &Cx) -> Button {
+    tip(
+        action(id, a, cx)
+            .size(px(32.))
+            .rounded(px(9.))
+            .justify_center()
+            .flex_none()
+            .child(icon(name, 18., c)),
+        label,
+    )
+}
+fn label(s: impl Into<SharedString>, size: f32, c: u32) -> Div {
+    div().text_size(px(size)).text_color(rgb(c)).child(s.into())
+}
+fn glass(bg: u32) -> Div {
+    div()
+        .bg(rgba(bg))
+        .border_1()
+        .border_color(rgba(0xffffff39))
+        .rounded(px(18.))
+        .overflow_hidden()
+}
+fn title(s: impl Into<SharedString>) -> Div {
+    label(s, 16., INK).font_weight(FontWeight::SEMIBOLD)
+}
+fn pill(id: impl Into<ElementId>, text: &str, a: Do, selected: bool, col: u32, cx: &Cx) -> Button {
+    action(id, a, cx)
+        .px_3()
+        .h(px(31.))
+        .flex_none()
+        .rounded_full()
+        .justify_center()
+        .bg(if selected {
+            rgba((col << 8) | 0xff)
+        } else {
+            rgba(0xffffff12)
+        })
+        .text_color(rgb(if selected { 0x091627 } else { INK }))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(text.to_owned())
+}
+impl Browser {
+    fn wallpaper(&self, blur: bool, x: f32, y: f32) -> Div {
+        let (width, height) = (self.area[0] as f32, self.area[1] as f32 + BAR);
+        let layer = div()
+            .absolute()
+            .left(px(-x))
+            .top(px(-y))
+            .w(px(width))
+            .h(px(height))
+            .overflow_hidden();
+        if let Some((sharp, frosted)) = &self.wall {
+            let p = if blur { frosted } else { sharp };
+            layer.child(img(p.clone()).size_full().object_fit(ObjectFit::Cover))
+        } else {
+            layer.bg(rgb(0x253258))
         }
+    }
+    fn chrome(&self, cx: &Cx) -> Div {
+        let width = self.area[0] as f32;
+        let accent = self.accent();
+        let p = &self.profile.state;
+        let t = self.current();
+        let compact = width < 800.;
+        let mut bar = row()
+            .h(px(43.))
+            .px_3()
+            .gap(px(6.))
+            .w_full()
+            .flex_none()
+            .child(icon("waypoint", 23., accent))
+            .when(!compact, |d| {
+                d.child(
+                    label("Waypoint", 14., INK)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .mr_3(),
+                )
+            });
+        let n = self.tabs.iter().filter(|t| t.pinned).count();
+        let free = (width - if compact { 290. } else { 410. }) - n as f32 * 52.;
+        let tab_width = (free / (self.tabs.len() - n).max(1) as f32).clamp(92., 221.);
+        let mut tabs = row().id("tabs").overflow_x_scroll().min_w_0().gap(px(4.));
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let selected = self.active == i;
+            let c = if selected { INK } else { SUB };
+            let b = action(("tab", tab.id), Do::Activate(i), cx)
+                .gap(px(8.))
+                .px(px(10.))
+                .flex_none()
+                .w(px(if tab.pinned { 48. } else { tab_width }))
+                .h(px(32.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(if selected { rgba(0xffffff38) } else { rgba(0) })
+                .bg(if selected {
+                    rgba(0xffffff22)
+                } else {
+                    rgba(0xffffff08)
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |b, _, w, c| b.perform(Do::Pin(i), w, c)),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |b, _, w, c| b.perform(Do::Close(i), w, c)),
+                )
+                .child(if tab.pinned && !tab.home() {
+                    if let Some(img_data) = &tab.favicon {
+                        img(img_data.clone())
+                            .size(px(19.))
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element()
+                    } else {
+                        let letter = Url::parse(&tab.url())
+                            .ok()
+                            .and_then(|u| u.host_str()?.trim_start_matches("www.").chars().next())
+                            .unwrap_or('•');
+                        label(letter.to_uppercase().to_string(), 15., accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .into_any_element()
+                    }
+                } else {
+                    icon(
+                        if tab.home() { "waypoint" } else { "globe" },
+                        16.,
+                        if tab.home() { accent } else { c },
+                    )
+                    .into_any_element()
+                })
+                .when(tab.pinned, |d| d.justify_center())
+                .when(!tab.pinned, |d| {
+                    d.child(label(tab.title(), 13., c).truncate().flex_1())
+                        .child(
+                            action(("close", tab.id), Do::Close(i), cx)
+                                .justify_center()
+                                .rounded_full()
+                                .size(px(18.))
+                                .child(icon("close", 14., c)),
+                        )
+                });
+            tabs = tabs.child(tip(
+                b,
+                &format!(
+                    "{} · Right-click to {}pin",
+                    short(&tab.title(), 48),
+                    if tab.pinned { "un" } else { "" }
+                ),
+            ))
+        }
+        bar = bar
+            .child(tabs)
+            .child(tool("new", "plus", "New tab  Ctrl+T", Do::New, INK, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(24.))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |e, w, _| {
+                        if e.click_count == 2 {
+                            w.zoom_window()
+                        } else if !cfg!(windows) {
+                            w.start_window_move()
+                        }
+                    }),
+            )
+            .when(self.profile.private, |d| {
+                d.child(icon("private", 17., accent))
+                    .child(label("Private", 12., accent))
+            })
+            .child(tool(
+                "tab-pin",
+                "pin",
+                if t.pinned { "Unpin tab" } else { "Pin tab" },
+                Do::Pin(self.active),
+                if t.pinned { accent } else { SUB },
+                cx,
+            ));
+        bar = bar
+            .child(tool(
+                "min-window",
+                "minus",
+                "Minimize",
+                Do::Minimize,
+                SUB,
+                cx,
+            ))
+            .child(tool(
+                "max-window",
+                "max",
+                "Maximize or restore",
+                Do::Maximize,
+                SUB,
+                cx,
+            ))
+            .child(tool(
+                "exit-window",
+                "close",
+                "Close Waypoint",
+                Do::Exit,
+                INK,
+                cx,
+            ));
+        let saved = p.bookmarks.iter().any(|l| l.url == t.url());
+        let addr = row()
+            .flex_1()
+            .min_w_0()
+            .h(px(37.))
+            .px_3()
+            .gap_2()
+            .rounded_full()
+            .bg(rgba(0x080e2469))
+            .border_1()
+            .border_color(rgba(0xffffff26))
+            .child(icon(
+                if t.home() {
+                    "search"
+                } else if t.url().starts_with("https:") {
+                    "lock"
+                } else {
+                    "globe"
+                },
+                15.,
+                SUB,
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_size(px(14.))
+                    .child(self.address.clone()),
+            )
+            .when(t.site.is_some(), |d| {
+                d.child(label(
+                    if compact { "Web" } else { "Compatibility" },
+                    11.,
+                    accent,
+                ))
+            })
+            .child(tool(
+                "mark",
+                "star",
+                if saved {
+                    "Remove bookmark"
+                } else {
+                    "Bookmark  Ctrl+D"
+                },
+                Do::Bookmark,
+                if saved { accent } else { INK },
+                cx,
+            ));
+        let controls = row()
+            .flex_none()
+            .w_full()
+            .px_3()
+            .gap(px(5.))
+            .h(px(BAR - 43.))
+            .pb(px(4.))
+            .child(tool(
+                "back",
+                "back",
+                "Back",
+                Do::Back,
+                if t.site.is_some() || t.view.can_back() {
+                    INK
+                } else {
+                    0x7785a5
+                },
+                cx,
+            ))
+            .child(tool(
+                "next",
+                "forward",
+                "Forward",
+                Do::Next,
+                if t.forward_site.is_some()
+                    || t.site
+                        .as_ref()
+                        .map_or_else(|| t.view.can_forward(), |s| s.next)
+                {
+                    INK
+                } else {
+                    0x7785a5
+                },
+                cx,
+            ))
+            .child(tool(
+                "reload",
+                if t.loading() { "close" } else { "reload" },
+                "Reload or stop",
+                Do::Reload,
+                INK,
+                cx,
+            ))
+            .child(tool(
+                "home",
+                "home",
+                "Homepage",
+                Do::Visit(HOME.into()),
+                INK,
+                cx,
+            ))
+            .child(addr)
+            .child(tool(
+                "protect",
+                if p.block_ads { "shield" } else { "shield-off" },
+                "Ad blocker",
+                Do::Panel(Panel::Shield),
+                if p.block_ads { accent } else { SUB },
+                cx,
+            ))
+            .when(!compact, |d| {
+                d.child(tool(
+                    "bookmarks",
+                    "star",
+                    "Bookmarks",
+                    Do::Panel(Panel::Bookmarks),
+                    INK,
+                    cx,
+                ))
+                .child(tool(
+                    "downloads",
+                    "download",
+                    "Downloads  Ctrl+J",
+                    Do::Panel(Panel::Downloads),
+                    INK,
+                    cx,
+                ))
+            })
+            .child(tool(
+                "settings",
+                "settings",
+                "Settings  Ctrl+,",
+                Do::Panel(Panel::Settings),
+                INK,
+                cx,
+            ))
+            .child(tool(
+                "more",
+                "menu",
+                "Browser menu",
+                Do::Panel(Panel::Menu),
+                INK,
+                cx,
+            ));
+        column()
+            .relative()
+            .h(px(BAR))
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .when(p.glass, |d| d.child(self.wallpaper(true, 0., 0.)))
+            .child(
+                column()
+                    .size_full()
+                    .bg(rgba(if p.glass { 0x0c112ba8 } else { 0x10192eff }))
+                    .border_b_1()
+                    .border_color(rgba(0xffffff22))
+                    .child(bar)
+                    .child(controls),
+            )
+    }
+    fn document(&mut self, w: &mut Window, cx: &Cx) -> AnyElement {
+        let area = self.area;
+        let t = self.current_mut();
+        if t.site.is_some() {
+            return column()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x131c31))
+                .child(label("Compatibility view", 14., SUB))
+                .into_any_element();
+        }
+        if t.size != area {
+            if let Err(e) = t.view.resize(area, t.zoom as f32 / 100.) {
+                t.error = Some(e)
+            }
+            t.size = area;
+            t.dirty = true
+        }
+        if t.error.is_none()
+            && t.view.page().is_some()
+            && !t.view.loading()
+            && (t.dirty || t.page_image.is_none())
+        {
+            match t.view.frame() {
+                Ok(f) => {
+                    if let Some(img) = image::RgbaImage::from_raw(f.size[0], f.size[1], f.rgba) {
+                        Self::drop_page(t, w);
+                        t.page_image = Some(start::picture(img));
+                        t.dirty = false
+                    }
+                }
+                Err(e) => t.error = Some(e),
+            }
+        }
+        let base = column()
+            .relative()
+            .size_full()
+            .justify_center()
+            .items_center()
+            .gap_3()
+            .bg(rgb(0x131c31));
+        if let Some(e) = &t.error {
+            return base
+                .child(title("Unable to open this page"))
+                .child(label(short(e, 180), 14., SUB))
+                .child(pill(
+                    "retry",
+                    "Try again",
+                    Do::Reload,
+                    true,
+                    self.accent(),
+                    cx,
+                ))
+                .into_any_element();
+        }
+        if t.view.loading() {
+            return base
+                .child(label("Opening page…", 15., SUB))
+                .child(pill("stop", "Stop", Do::Reload, false, INK, cx))
+                .into_any_element();
+        }
+        if let Some(pic) = &t.page_image {
+            let pt = |p: Point<Pixels>| [f32::from(p.x), f32::from(p.y) - BAR];
+            return base
+                .id("document")
+                .child(img(pic.clone()).size_full().object_fit(ObjectFit::Fill))
+                .when(!self.hover.is_empty(), |d| d.cursor_pointer())
+                .on_scroll(cx.listener(|b, e: &ScrollEvent, _, cx| {
+                    let d = e.delta.pixel_delta(px(46.));
+                    let t = b.current_mut();
+                    t.view
+                        .scroll(-f32::from(d.x) as f64, -f32::from(d.y) as f64);
+                    t.dirty = true;
+                    cx.notify()
+                }))
+                .on_mouse_move(cx.listener(move |b, e: &MouseMoveEvent, _, cx| {
+                    let pos = pt(e.position);
+                    let t = b.current_mut();
+                    t.view.hover(Some(pos));
+                    let href = t.view.link_at(pos).map(|l| l.href).unwrap_or_default();
+                    if href != b.hover {
+                        b.hover = href;
+                        cx.notify()
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |b, e: &MouseDownEvent, _, cx| {
+                        if let Some(link) = b.current().view.link_at(pt(e.position)) {
+                            b.save_download(Some(link.href), cx)
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |b, e: &MouseDownEvent, _, cx| {
+                        if let Some(link) = b.current().view.link_at(pt(e.position)) {
+                            b.open(&link.href, false);
+                            b.sync(cx);
+                            cx.notify()
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |b, e: &MouseDownEvent, w, cx| {
+                        b.focus.focus(w, cx);
+                        match b.current_mut().view.click(pt(e.position)) {
+                            Ok(Some(link)) => {
+                                if e.modifiers.control || link.new_tab {
+                                    b.open(&link.href, false);
+                                    b.sync(cx)
+                                } else {
+                                    b.visit(&link.href, cx)
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => b.notify(e),
+                        }
+                        cx.notify()
+                    }),
+                )
+                .into_any_element();
+        }
+        base.into_any_element()
+    }
+}
+impl Render for Browser {
+    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        self.area = area(w);
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if let Some(site) = &mut t.site
+                && let Err(e) = site.position(
+                    w,
+                    BAR,
+                    i == self.active && self.panel.is_none(),
+                    t.zoom,
+                    self.profile.private,
+                )
+            {
+                t.site = None;
+                t.error = Some(e);
+            }
+        }
+        let t = self.current();
+        let url = t.url();
+
+        if !self.address.read(cx).focus_handle.is_focused(w) {
+            let current = if t.home() { "" } else { url.as_str() };
+            if content(&self.address, cx) != current {
+                field(&self.address, current, cx)
+            }
+        }
+        let content = if self.current().home() {
+            self.homepage(cx).into_any_element()
+        } else {
+            self.document(w, cx)
+        };
+        let mut root = column()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(0x0e1734))
+            .text_color(rgb(INK))
+            .text_size(px(14.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::shortcuts))
+            .child(self.chrome(cx))
+            .child(div().flex_1().min_h_0().w_full().child(content));
+        if !self.hover.is_empty() && !self.current().home() {
+            root = root.child(
+                label(short(&self.hover, 96), 12., INK)
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .bg(rgb(0x202a45))
+                    .px_3()
+                    .py_1(),
+            );
+        }
+        if let Some(p) = self.panel {
+            root = root
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(BAR))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .bg(rgba(0x05091c38))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|b, _, w, cx| {
+                                cx.stop_propagation();
+                                b.perform(Do::Dismiss, w, cx)
+                            }),
+                        ),
+                )
+                .child(self.drawer(p, cx));
+        }
+        if let Some((msg, _)) = &self.toast {
+            root = root.child(
+                label(short(msg, 108), 13., INK)
+                    .absolute()
+                    .bottom_5()
+                    .left_5()
+                    .max_w(px(370.))
+                    .bg(rgb(0x1c2842))
+                    .border_1()
+                    .border_color(rgba(0xffffff30))
+                    .rounded_lg()
+                    .shadow_lg()
+                    .px_4()
+                    .py_2(),
+            );
+        }
+        root
+    }
+}
+#[path = "surfaces.rs"]
+mod surfaces;
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Engine, HOME, Tab, WebResult, pack_pins};
+    fn tab(engine: &Engine, id: usize, pinned: bool) -> Tab {
+        Tab {
+            id,
+            view: engine.view([640, 480]).unwrap(),
+            requested: HOME.into(),
+            error: None,
+            pinned,
+            dirty: true,
+            zoom: 100,
+            size: [640, 480],
+            page_image: None,
+            site: None,
+            forward_site: None,
+            icon_key: String::new(),
+            favicon: None,
+        }
+    }
+    #[test]
+    fn pin_and_unpin_keep_active_identity() {
+        let engine = Engine::new(false);
+        let mut tabs = [
+            tab(&engine, 1, false),
+            tab(&engine, 2, true),
+            tab(&engine, 3, true),
+        ];
+        let active = pack_pins(&mut tabs, 0);
+        assert_eq!(tabs.each_ref().map(|t| t.id), [2, 3, 1]);
+        assert_eq!(tabs[active].id, 1);
+        tabs[0].pinned = false;
+        let active = pack_pins(&mut tabs, 0);
+        assert_eq!(tabs[active].id, 2);
+        assert_eq!(tabs[0].id, 3);
+    }
+    #[test]
+    fn desktop_uses_rustium_for_navigation_and_history() -> WebResult<()> {
+        let mut t = tab(&Engine::new(false), 1, false);
+        t.view.navigate(HOME)?;
+        t.view.settle(Duration::from_secs(15))?;
+        assert!(t.home());
+        t.view.navigate("waypoint://start/guide")?;
+        assert!(!t.home());
+        t.view.settle(Duration::from_secs(15))?;
+        assert_eq!(t.url(), "waypoint://start/guide");
+        t.view.back()?;
+        assert!(t.home());
+        t.view.settle(Duration::from_secs(15))?;
+        assert!(t.view.can_forward());
+        t.view.forward()?;
+        assert!(!t.home());
+        Ok(())
     }
 }

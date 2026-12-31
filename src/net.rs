@@ -57,6 +57,7 @@ impl Workers {
 pub struct Client {
     loader: Arc<Result<browser_loader::Loader>>,
     pub javascript: bool,
+    pub block_ads: bool,
     pub assets: Workers,
 }
 #[derive(Debug)]
@@ -77,6 +78,7 @@ impl Default for Client {
     fn default() -> Self {
         Self {
             javascript: true,
+            block_ads: false,
             loader: Arc::new(
                 browser_loader::Loader::with_limits(browser_loader::Limits {
                     max_bytes: MAX_HTML as usize,
@@ -237,7 +239,11 @@ impl Client {
                 url.clone(),
                 accept,
                 MAX_FONT as usize,
-                |p, u| asset_allowed(p, u).is_ok(),
+                if self.block_ads {
+                    filtered_asset
+                } else {
+                    |p, u| asset_allowed(p, u).is_ok()
+                },
             )) {
                 Ok(r) => r,
                 Err(e) => {
@@ -563,7 +569,13 @@ impl NetProvider for Resources {
         } else if stats.cancelled.load(Ordering::Acquire) {
             Err("Stopped".into())
         } else {
-            asset_allowed(&page, &u)
+            asset_allowed(&page, &u).and_then(|_| {
+                if client.block_ads && crate::filter::blocked(&u) {
+                    Err("Blocked by Waypoint".into())
+                } else {
+                    Ok(())
+                }
+            })
         };
         if let Err(reason) = policy {
             finish.fail(handler, u, reason);
@@ -623,6 +635,57 @@ impl NetProvider for Resources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blocker_applies_to_requests_and_redirects() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let page = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let addr = page.join("ads.js").unwrap();
+        let redirect = page.join("go").unwrap();
+        let requests = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 4096];
+                let n = stream.read(&mut request).unwrap();
+                let path = String::from_utf8_lossy(&request[..n])
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .to_string();
+                let reply = if path == "/go" {
+                    "HTTP/1.1 302 Found\r\nLocation: /ads.js\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+                paths.push(path);
+            }
+            paths
+        });
+        let mut client = Client::default();
+        let get = |c: &Client, url: &Url| {
+            c.get(
+                url.clone(),
+                &page,
+                || false,
+                &mut ResourceReport::new(url),
+                "*/*",
+            )
+        };
+        client.block_ads = true;
+        assert!(get(&client, &addr).is_err());
+        assert!(get(&client, &redirect).is_err());
+        client.block_ads = false;
+        assert!(get(&client, &redirect).is_ok());
+        assert_eq!(requests.join().unwrap(), ["/go", "/go", "/ads.js"]);
+    }
     #[test]
     fn rejected_reservation_preserves_capacity_for_smaller_assets() {
         let mut budget = Budget::default();
@@ -707,11 +770,20 @@ impl Client {
             for url in urls {
                 let loader = loader.clone();
                 let base = page.clone();
+                let filter = self.block_ads;
                 jobs.spawn(async move {
                     let r = loader
-                        .asset(&base, url.clone(), "*/*", 2 << 20, |p, u| {
-                            p.origin() == u.origin() && asset_allowed(p, u).is_ok()
-                        })
+                        .asset(
+                            &base,
+                            url.clone(),
+                            "*/*",
+                            2 << 20,
+                            if filter {
+                                filtered_script
+                            } else {
+                                |p, u| p.origin() == u.origin() && asset_allowed(p, u).is_ok()
+                            },
+                        )
                         .await
                         .ok()?;
                     let media = mime(r.headers.get("content-type")?.to_str().ok()?);
@@ -746,4 +818,11 @@ impl Client {
             scripts
         })
     }
+}
+
+fn filtered_asset(p: &Url, u: &Url) -> bool {
+    asset_allowed(p, u).is_ok() && !crate::filter::blocked(u)
+}
+fn filtered_script(p: &Url, u: &Url) -> bool {
+    p.origin() == u.origin() && filtered_asset(p, u)
 }

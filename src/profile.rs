@@ -19,6 +19,23 @@ pub struct Link {
 #[serde(default)]
 pub struct Settings {
     pub scripts: bool,
+    pub compatibility: bool,
+    pub block_ads: bool,
+    pub search: usize,
+    pub accent: usize,
+    pub glass: bool,
+    pub wallpaper: usize,
+    pub pictures: Vec<PathBuf>,
+    pub daily: bool,
+    pub shuffle_seed: u32,
+    pub show_clock: bool,
+    pub clock_24: bool,
+    pub show_shortcuts: bool,
+    pub news: bool,
+    pub topic: usize,
+    pub zoom: u16,
+    pub shortcuts: Vec<Link>,
+    pub pins: Vec<String>,
     pub keep_history: bool,
     pub bookmarks: Vec<Link>,
     pub history: Vec<Link>,
@@ -27,6 +44,36 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             scripts: true,
+            compatibility: true,
+            block_ads: true,
+            search: 0,
+            accent: 0,
+            glass: true,
+            wallpaper: 0,
+            pictures: vec![],
+            daily: true,
+            shuffle_seed: getrandom::u32().unwrap_or(0xab1e5eed).max(1),
+            show_clock: true,
+            clock_24: false,
+            show_shortcuts: true,
+            news: true,
+            topic: 0,
+            zoom: 100,
+            pins: vec![],
+            shortcuts: [
+                ("YouTube", "https://www.youtube.com/"),
+                ("GitHub", "https://github.com/"),
+                ("Gmail", "https://mail.google.com/"),
+                ("Wikipedia", "https://en.wikipedia.org/"),
+                ("Reddit", "https://www.reddit.com/"),
+                ("Field guide", "waypoint://start/guide"),
+            ]
+            .into_iter()
+            .map(|(title, url)| Link {
+                title: title.into(),
+                url: url.into(),
+            })
+            .collect(),
             keep_history: true,
             bookmarks: vec![],
             history: vec![],
@@ -90,7 +137,7 @@ fn key_transform(input: &mut [u8], _: bool) -> Result<Vec<u8>> {
     Ok(input.to_vec())
 }
 
-fn root() -> Result<PathBuf> {
+pub(crate) fn root() -> Result<PathBuf> {
     #[cfg(windows)]
     let home = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
@@ -141,11 +188,19 @@ impl Profile {
                 }],
             ))
             .map_err(|e| e.to_string())?;
-        let state = if let Some(s) = result.results[0].as_str() {
+        let mut state: Settings = if let Some(s) = result.results[0].as_str() {
             serde_json::from_str(s).map_err(|e| e.to_string())?
         } else {
             Settings::default()
         };
+        state.search = state.search.min(2);
+        state.accent = state.accent.min(3);
+        state.topic = state.topic.min(2);
+        state.zoom = state.zoom.clamp(50, 200);
+        state.pictures.truncate(24);
+        state.pins.truncate(10);
+        state.shortcuts.truncate(12);
+        state.wallpaper = state.wallpaper.min(state.pictures.len() + 2);
         Ok(Self {
             db: Some(db),
             state,
@@ -222,6 +277,15 @@ impl Profile {
 mod tests {
     use super::*;
     #[test]
+    fn old_profiles_keep_their_preferences() {
+        let p: Settings = serde_json::from_str(
+            r#"{"scripts":false,"keep_history":false,"bookmarks":[],"history":[]}"#,
+        )
+        .unwrap();
+        assert!(!p.scripts && !p.keep_history);
+        assert!(p.block_ads && p.glass && !p.shortcuts.is_empty());
+    }
+    #[test]
     fn reopen_and_clear() {
         let temp = tempfile::tempdir().unwrap();
         let url = Url::parse("https://example.com/page").unwrap();
@@ -231,6 +295,13 @@ mod tests {
             p.record(&url, "Example", true);
             p.record(&url, "Example", false);
             p.state.scripts = false;
+            p.state.news = false;
+            p.state.block_ads = false;
+            p.state.accent = 2;
+            p.state.daily = true;
+            p.state.pictures.push("photo.jpg".into());
+            p.state.pins.push(url.to_string());
+            p.state.shortcuts.clear();
             p.save();
             assert!(p.notice.is_none())
         }
@@ -239,6 +310,11 @@ mod tests {
             assert_eq!(p.state.bookmarks.len(), 1);
             assert_eq!(p.state.history.len(), 1);
             assert!(!p.state.scripts);
+            assert!(p.state.daily && !p.state.news && !p.state.block_ads);
+            assert_eq!(p.state.accent, 2);
+            assert_eq!(p.state.pins, vec![url.to_string()]);
+            assert_eq!(p.state.pictures, vec![PathBuf::from("photo.jpg")]);
+            assert!(p.state.shortcuts.is_empty());
             p.record(&url, "Example", true);
             p.state.history.clear();
             p.save()

@@ -9,3 +9,8 @@ pub type Result<T> = std::result::Result<T, String>;
 
 pub mod bridge;
 pub mod live;
+
+/// Waypoint host adapter for the Rustium embedding API.
+pub mod rustium;
+
+pub mod filter;
