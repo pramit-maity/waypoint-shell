@@ -15,7 +15,9 @@ The desktop shell connects Waypoint’s GPUI window to navigation, history, book
 
 > **Building 0.6.0?** Use the [0.6.0 tag](https://github.com/pramit-maity/waypoint-shell/tree/0.6.0) or the source ZIP above. The code on `main` is still at 0.5.0.
 
-![Waypoint Shell showing the pinned YouTube icon and the compatibility view](https://raw.githubusercontent.com/pramit-maity/waypoint-browser/0.6.0/validation/waypoint-youtube.png)
+![Waypoint settings over Polar night with glass, ad filtering and site compatibility controls](media/waypoint-0.6.0-settings.png)
+
+*Waypoint Shell 0.6.0 on Linux. The settings panel shows the glass effect, zoom and site compatibility controls.*
 
 ## What changed in 0.6.0
 
@@ -23,7 +25,11 @@ The desktop shell connects Waypoint’s GPUI window to navigation, history, book
 - [Artwork loading](https://github.com/pramit-maity/waypoint-shell/blob/0.6.0/src/online.rs) fetches Bing’s daily photo and credit, then caches the last good photo for offline use. Select **Customize → Bing daily photograph** to enable it.
 - [The site view helper](https://github.com/pramit-maity/waypoint-shell/tree/0.6.0/site-view/src) opens YouTube, Facebook and Instagram inside the active tab with WebView2 on Windows or WebKitGTK 4.1 on Linux. Rustium 0.5.0 remains the default for other sites.
 
-[Homepage preview](https://raw.githubusercontent.com/pramit-maity/waypoint-browser/0.6.0/validation/gpui.png) · [GPUI guide](https://github.com/pramit-maity/waypoint-browser/blob/0.6.0/GPUI.md) · [Homepage and panels](https://github.com/pramit-maity/waypoint-shell/blob/0.6.0/src/surfaces.rs) · [Request rules](https://github.com/pramit-maity/waypoint-shell/blob/0.6.0/src/filter.rs)
+| New tab · Alpine glow | Customize homepage · Bing daily photo |
+| --- | --- |
+| ![Alpine glow new tab with YouTube, Facebook and Instagram pinned, homepage shortcuts and technology headlines](media/waypoint-0.6.0-home.png) | ![Customize homepage panel with Bing daily photograph enabled and pinned shortcuts](media/waypoint-0.6.0-customize.png) |
+
+[GPUI guide](https://github.com/pramit-maity/waypoint-browser/blob/0.6.0/GPUI.md) · [Homepage and panels](https://github.com/pramit-maity/waypoint-shell/blob/0.6.0/src/surfaces.rs) · [Request rules](https://github.com/pramit-maity/waypoint-shell/blob/0.6.0/src/filter.rs)
 
 ## Why Rust
 
