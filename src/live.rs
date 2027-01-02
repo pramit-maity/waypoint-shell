@@ -32,6 +32,7 @@ pub struct Live {
     ticks: usize,
     pub errors: usize,
     pub restricted: bool,
+    pub(crate) media_policy: Vec<String>,
     pub(crate) changes: (Option<String>, Vec<String>),
 }
 impl Drop for Live {
@@ -126,6 +127,7 @@ impl Live {
             errors: 0,
             changes: Default::default(),
             restricted: !policies.is_empty(),
+            media_policy: policies.clone(),
         };
         let init = (
             url.to_string(),

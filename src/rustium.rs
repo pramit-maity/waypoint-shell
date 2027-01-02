@@ -37,6 +37,9 @@ impl Engine {
     pub fn download(&self, url: &Url, path: &std::path::Path) -> Result<usize> {
         self.client.download(url, path)
     }
+    pub fn clear_cache(&self) {
+        self.client.clear_cache()
+    }
     pub fn clear_session(&self) {
         self.client.clear_session()
     }
@@ -131,9 +134,24 @@ pub enum Event {
 
 impl WebView {
     /// Policies belong to the host and apply to subsequent navigations.
+    pub fn set_content_policy(&mut self, images: bool, secure: bool) {
+        self.engine.client.images = images;
+        self.engine.client.secure = secure;
+    }
     pub fn set_policy(&mut self, scripts: bool, block_ads: bool) {
         self.engine.client.javascript = scripts;
         self.engine.client.block_ads = block_ads;
+    }
+    /// A host can run this request on a background thread after the user presses Play.
+    pub fn media_request(
+        &self,
+        index: usize,
+    ) -> Result<impl FnOnce() -> Result<Vec<u8>> + Send + 'static + use<>> {
+        let page = self.page().ok_or("Page not ready")?;
+        let item = page.media.get(index).ok_or("No media available")?.clone();
+        let client = self.engine.client.clone();
+        let url = page.url.clone();
+        Ok(move || client.media_bytes(&url, &item))
     }
     pub fn page(&self) -> Option<&Page> {
         self.page.as_ref()
@@ -391,6 +409,7 @@ mod tests {
             .visit(address("waypoint://start/guide").unwrap())
             .unwrap();
         let s = Source {
+            media: vec![],
             live: None,
             script_note: None,
             url: old.url.clone(),

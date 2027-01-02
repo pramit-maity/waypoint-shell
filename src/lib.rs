@@ -14,4 +14,6 @@ pub mod live;
 pub mod rustium;
 
 pub mod filter;
+pub mod media;
+pub mod playback;
 pub mod reader;

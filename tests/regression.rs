@@ -249,6 +249,7 @@ fn built_in_test() {
 }
 fn make_page(html: &str, size: [u32; 2], scale: f32) -> Page {
     let source = Source {
+        media: vec![],
         live: None,
         script_note: None,
         url: u("https://a.test/x/doc"),

@@ -285,7 +285,7 @@ fn two_temporary_image_failures_recover_and_paint() {
         }
         assert_eq!(hits, [2, 2]);
     });
-    let source=Source{live:None,script_note:None,url,status:200,html:"<!doctype html><style>img{position:absolute;top:4px;width:40px;height:40px}</style><img style='left:4px' src='/red.png'><img style='left:64px' src='/blue.png'>".into()};
+    let source=Source{media:vec![],live:None,script_note:None,url,status:200,html:"<!doctype html><style>img{position:absolute;top:4px;width:40px;height:40px}</style><img style='left:4px' src='/red.png'><img style='left:64px' src='/blue.png'>".into()};
     let mut page = Page::new(source, Client::default(), [160, 100], 1.).unwrap();
     page.settle(Duration::from_secs(12)).unwrap();
     run.join().unwrap();

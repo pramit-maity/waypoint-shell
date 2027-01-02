@@ -19,6 +19,14 @@ pub struct Link {
 #[serde(default)]
 pub struct Settings {
     pub scripts: bool,
+    pub media_enabled: bool,
+    pub media_muted: bool,
+    pub volume: u8,
+    pub quiet_sites: Vec<String>,
+    pub blocked_media: Vec<String>,
+    pub show_images: bool,
+    pub secure_links: bool,
+
     pub block_ads: bool,
     pub search: usize,
     pub accent: usize,
@@ -43,6 +51,14 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             scripts: true,
+            media_enabled: true,
+            media_muted: false,
+            volume: 70,
+            quiet_sites: vec![],
+            blocked_media: vec![],
+            show_images: true,
+            secure_links: false,
+
             block_ads: true,
             search: 0,
             accent: 0,
@@ -194,6 +210,9 @@ impl Profile {
         state.search = state.search.min(2);
         state.accent = state.accent.min(3);
         state.topic = state.topic.min(crate::start::TOPICS.len() - 1);
+        state.volume = state.volume.min(100);
+        state.quiet_sites.truncate(128);
+        state.blocked_media.truncate(128);
         state.zoom = state.zoom.clamp(50, 200);
         state.pictures.truncate(24);
         state.pins.truncate(10);

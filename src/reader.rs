@@ -332,9 +332,9 @@ pub fn view(url: &Url, html: &str) -> Option<View> {
                 heading = title
             }
             if url.path() == "/watch" || url.path().starts_with("/shorts/") {
-                "This view supports public video details and links. Video playback is unavailable."
+                "This view supports public video details and links. Use Play when the page supplies a supported MP4."
             } else if !cards.seen.is_empty() {
-                "Video listings from the page. Open a title for its details. Playback is unavailable."
+                "Video listings from the page. Open a title for its details. Playback depends on a directly supplied MP4."
             } else if matches!(url.path(), "/" | "/results") {
                 diagnostic = true;
                 "YouTube supplied no video listings. Search from the toolbar or type yt followed by a topic in the address bar."

@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 #[allow(unsafe_code)]
+mod audio;
+#[allow(unsafe_code)]
 mod profile;
 use browser_shell::{
     Result, checks,
@@ -18,9 +20,9 @@ mod start;
 fn run() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
-        Some("--version" | "-V") => println!("Waypoint 0.7.0 • Rustium 0.6.0"),
+        Some("--version" | "-V") => println!("Waypoint 0.8.0 • Rustium 0.7.0"),
         Some("-h" | "--help") => println!(
-            "Waypoint Desktop 0.7.0 • Rustium 0.6.0\nwaypoint [ADDRESS]\nwaypoint --self-test\nwaypoint --inspect URL\nwaypoint --snapshot URL OUTPUT.png [WIDTH HEIGHT]\nNo arguments opens a local start page. Only use public test pages."
+            "Waypoint Desktop 0.8.0 • Rustium 0.7.0\nwaypoint [ADDRESS]\nwaypoint --self-test\nwaypoint --inspect URL\nwaypoint --snapshot URL OUTPUT.png [WIDTH HEIGHT]\nNo arguments opens a local start page. Only use public test pages."
         ),
         Some("--self-test") => {
             checks::installed()?;
@@ -67,7 +69,7 @@ fn run() -> Result<()> {
                 serde_json::json!({
                     "url":page.url.as_str(),
                     "title":page.title,
-                    "status":page.status,
+                    "status":page.status,"media_candidates":page.media.len(),
                     "size":size,
                     "scroll":page.offset(),
                     "extent":page.extent(),

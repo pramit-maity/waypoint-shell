@@ -59,11 +59,14 @@ impl Workers {
 pub struct Client {
     loader: Arc<Result<browser_loader::Loader>>,
     pub javascript: bool,
+    pub images: bool,
+    pub secure: bool,
     pub block_ads: bool,
     pub assets: Workers,
 }
 #[derive(Debug)]
 pub struct Source {
+    pub media: Vec<crate::media::Candidate>,
     pub live: Option<crate::live::Live>,
     pub script_note: Option<String>,
     pub url: Url,
@@ -80,6 +83,8 @@ impl Default for Client {
     fn default() -> Self {
         Self {
             javascript: true,
+            images: true,
+            secure: false,
             block_ads: false,
             loader: Arc::new(
                 browser_loader::Loader::with_limits(browser_loader::Limits {
@@ -290,6 +295,46 @@ impl Client {
             });
         }
     }
+    fn media_page(url: Url) -> Source {
+        Source{media:vec![crate::media::Candidate::direct(&url)],live:None,script_note:Some("Media ready for user request".into()),status:0,url,
+        html:r#"<!doctype html><title>Media • Rustium</title><body style="margin:0;background:#10182b;color:#eefaff;font-family:sans-serif;padding:8%"><h1>Open media</h1><p>Choose Play above to load this address in the Rustium player.</p><p>Supports short MP4, M4A, MP3, WAV, FLAC and Vorbis files up to 48 MiB.</p>"#.into()}
+    }
+    pub fn media_bytes(&self, page: &Url, item: &crate::media::Candidate) -> Result<Vec<u8>> {
+        let loader = self.loader.as_ref().as_ref().map_err(Clone::clone)?;
+        let allow: fn(&Url, &Url) -> bool = match (item.same_origin, self.block_ads) {
+            (true, true) => filtered_script,
+            (true, false) => |p, u| p.origin() == u.origin() && asset_allowed(p, u).is_ok(),
+            (false, true) => filtered_asset,
+            (false, false) => |p, u| asset_allowed(p, u).is_ok(),
+        };
+        if !allow(page, &item.url) {
+            return Err("Media blocked by page or browser policy".into());
+        }
+        let r = block(loader.asset(
+            page,
+            item.url.clone(),
+            "video/mp4,audio/*;q=0.9,*/*;q=0.1",
+            rustium_media::BYTES,
+            allow,
+        ))
+        .map_err(|e| e.to_string())?;
+        if r.status.as_u16() != 200 {
+            return Err(format!("Media returned HTTP {}", r.status));
+        }
+        let ty = r
+            .content_type()
+            .map(|m| m.essence_str().to_owned())
+            .unwrap_or_default();
+        if !ty.is_empty() && !crate::media::playable(&ty) && ty != "application/octet-stream" {
+            return Err("The server did not supply supported media".into());
+        }
+        Ok(r.body)
+    }
+    pub fn clear_cache(&self) {
+        if let Ok(l) = self.loader.as_ref() {
+            l.clear_cache()
+        }
+    }
     pub fn clear_session(&self) {
         if let Ok(l) = self.loader.as_ref() {
             l.clear_session()
@@ -310,6 +355,9 @@ impl Client {
         loop {
             if cancel() {
                 return Err("Stopped".into());
+            }
+            if self.secure && current.scheme() == "http" && !local(&current) {
+                current.set_scheme("https").map_err(|_| "HTTPS required")?;
             }
             let (mut source, readable) = self.document(&current, &cancel)?;
             if cancel() {
@@ -357,6 +405,7 @@ impl Client {
         if u.scheme() == "waypoint" {
             return Ok((
                 Source {
+                    media: vec![],
                     url: u.clone(),
                     live: None,
                     script_note: None,
@@ -367,6 +416,9 @@ impl Client {
             ));
         }
         let loader = self.loader.as_ref().as_ref().map_err(Clone::clone)?;
+        if crate::media::extension(u) {
+            return Ok((Self::media_page(u.clone()), false));
+        }
         let result = block(loader.load(u.clone())).map_err(|e| match e {
             browser_loader::LoadError::Address(browser_loader::AddressError::Scheme) => {
                 "Only HTTP and HTTPS can be loaded".to_string()
@@ -406,6 +458,9 @@ impl Client {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        if (200..300).contains(&status) && crate::media::playable(&media) && !disposition {
+            return Ok((Self::media_page(body.url), false));
+        }
         let html = match media.as_str() {
             "text/html" | "application/xhtml+xml" | "" => decode(&body.bytes, &body.media),
             "text/plain" | "text/css" | "application/json" | "application/xml" | "text/xml" => {
@@ -428,6 +483,15 @@ impl Client {
         };
         let (mut live, mut script_note) = (None, None);
         let mut html = html;
+        let is_html = matches!(media.as_str(), "text/html" | "application/xhtml+xml" | "");
+        let valid_policy =
+            !disposition && is_html && meta_policies(&html, &mut policies) && policies.len() <= 32;
+        let mut candidates = if valid_policy && (200..300).contains(&status) {
+            crate::media::discover(&body.url, &html, &policies)
+        } else {
+            vec![]
+        };
+        let media_policy = policies.clone();
         if matches!(media.as_str(), "text/html" | "application/xhtml+xml" | "")
             && self.javascript
             && html
@@ -435,10 +499,7 @@ impl Client {
                 .windows(7)
                 .any(|w| w.eq_ignore_ascii_case(b"<script"))
         {
-            if disposition
-                || !meta_policies(&html, &mut policies)
-                || policy::Rules::new(&policies).blocked()
-            {
+            if disposition || !valid_policy || policy::Rules::new(&policies).blocked() {
                 script_note = Some("Scripts skipped by document policy".into());
             } else {
                 if !policies.is_empty() {
@@ -458,6 +519,15 @@ impl Client {
                 ) {
                     Ok((worker, snapshot)) => {
                         live = Some(worker);
+                        if (200..300).contains(&status) {
+                            for candidate in
+                                crate::media::discover(&body.url, &snapshot, &media_policy)
+                            {
+                                if candidates.len() < 12 && !candidates.contains(&candidate) {
+                                    candidates.push(candidate)
+                                }
+                            }
+                        }
                         html = snapshot
                     }
                     Err(e) => script_note = Some(e),
@@ -469,6 +539,7 @@ impl Client {
         }
         Ok((
             Source {
+                media: candidates,
                 live,
                 script_note,
                 url: body.url,
@@ -665,7 +736,32 @@ impl NetProvider for Resources {
             Err("Stopped".into())
         } else {
             asset_allowed(&page, &u).and_then(|_| {
-                if client.block_ads && crate::filter::blocked(&u) {
+                if !client.images
+                    && (req
+                        .headers
+                        .get("accept")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|a| a.starts_with("image/"))
+                        || u.as_str().starts_with("data:image/")
+                        || u.path().rsplit_once('.').is_some_and(|(_, ext)| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "png"
+                                    | "jpg"
+                                    | "jpeg"
+                                    | "gif"
+                                    | "svg"
+                                    | "webp"
+                                    | "avif"
+                                    | "bmp"
+                                    | "ico"
+                                    | "heic"
+                                    | "jxl"
+                            )
+                        }))
+                {
+                    Err("Images disabled".into())
+                } else if client.block_ads && crate::filter::blocked(&u) {
                     Err("Blocked by Waypoint".into())
                 } else {
                     Ok(())
@@ -703,6 +799,12 @@ impl NetProvider for Resources {
                     (b.url.into(), b.bytes)
                 };
                 finish.report.bytes = data.len();
+                if !client.images
+                    && (finish.report.media.starts_with("image/")
+                        || image::guess_format(&data).is_ok())
+                {
+                    return Err("Images disabled".into());
+                }
                 validate_large_font(&data, &finish.report.media)?;
                 let (data, px) = crate::bridge::decode_asset(data, &finish.report.media)?;
                 stats.budget.lock().unwrap().charge(data.len(), px)?;

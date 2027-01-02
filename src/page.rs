@@ -24,6 +24,7 @@ pub struct Link {
     pub new_tab: bool,
 }
 pub struct Page {
+    pub media: Vec<crate::media::Candidate>,
     doc: BaseDocument,
     layout: browser_layout::DesktopLayout,
     canvas: [u8; 4],
@@ -117,6 +118,7 @@ impl Page {
                 .and_then(|e| resolve_link(&source.url, e.attr(local_name!("href"))?).ok());
             let fragment = source.url.fragment().map(str::to_owned);
             let mut page = Self {
+                media: source.media,
                 doc,
                 layout: Default::default(),
                 canvas: browser_paint::desktop::canvas(parsed.canvas)?,
@@ -316,8 +318,10 @@ impl Page {
         if let Some(live) = self.live.as_mut() {
             match live.poll() {
                 Ok(Some(html)) => {
+                    let refreshed = crate::media::discover(&self.url, &html, &live.media_policy);
                     let xy = self.offset();
                     let source = Source {
+                        media: refreshed,
                         live: self.live.take(),
                         script_note: None,
                         url: self.url.clone(),

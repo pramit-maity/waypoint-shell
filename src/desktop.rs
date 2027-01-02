@@ -41,6 +41,10 @@ enum Panel {
 }
 #[derive(Clone, Debug)]
 enum Do {
+    Media(player::Control),
+    SiteMedia(bool),
+    Duplicate,
+    ClearCache,
     Minimize,
     Maximize,
     Exit,
@@ -160,6 +164,8 @@ enum Message {
     Download(usize, WebResult<usize>),
 }
 struct Browser {
+    player: Option<player::Player>,
+    selection: usize,
     profile: Profile,
     engine: Engine,
     tabs: Vec<Tab>,
@@ -234,6 +240,8 @@ impl Browser {
         let (tx, rx) = mpsc::channel();
         let now = start::clock();
         let mut b = Self {
+            player: None,
+            selection: 0,
             profile,
             engine,
             tabs: vec![],
@@ -343,6 +351,7 @@ impl Browser {
         };
         let p = &self.profile.state;
         view.set_policy(p.scripts, p.block_ads);
+        view.set_content_policy(p.show_images, p.secure_links);
         let zoom = p.zoom;
         let _ = view.resize(self.area, zoom as f32 / 100.);
         let error = view.navigate(url).err();
@@ -545,6 +554,7 @@ impl Browser {
             self.pins()
         }
         if active_changed {
+            self.selection = 0;
             if self.current().home() {
                 self.feed(false)
             }
@@ -560,6 +570,10 @@ impl Browser {
             .is_some_and(|x| x.1.elapsed().as_secs() >= 4)
         {
             self.toast = None;
+            changed = true
+        }
+        if self.player_tick(cx) {
+            busy = true;
             changed = true
         }
         if changed {
@@ -682,6 +696,33 @@ impl Browser {
         let key = &e.keystroke;
         let m = key.modifiers;
         let k = key.key.as_str();
+        if k == "f11" {
+            self.perform(Media(player::Control::Full), w, cx);
+            return;
+        }
+        if self.player.is_some()
+            && self.panel.is_none()
+            && !m.control
+            && !m.platform
+            && !m.alt
+            && !self.address.read(cx).focus_handle.is_focused(w)
+        {
+            use player::Control as C;
+            let code = match k {
+                "escape" => C::Close,
+                "space" | "k" => C::Toggle,
+                "right" => C::Jump(10),
+                "left" => C::Jump(-10),
+                "up" => C::Volume(10),
+                "down" => C::Volume(-10),
+                "m" => C::Mute,
+                "f" => C::Full,
+                _ => return,
+            };
+            self.perform(Media(code), w, cx);
+            cx.stop_propagation();
+            return;
+        }
         let action = if m.control || m.platform {
             match k {
                 "t" if m.shift => Reopen,
@@ -760,7 +801,58 @@ impl Browser {
         let t = self.active;
         let url = self.current().url();
         let title = self.current().title();
+        if matches!(
+            &a,
+            New | Reopen
+                | Activate(_)
+                | Visit(_)
+                | Back
+                | Next
+                | Reload
+                | Submit
+                | Search
+                | Duplicate
+        ) || matches!(&a,Close(i) if *i==self.active)
+        {
+            self.close_player(cx)
+        }
         match a {
+            Media(cmd) => self.player_action(cmd, w, cx),
+            ClearCache => {
+                self.engine.clear_cache();
+                self.notify("Cleared the in-memory HTTP cache")
+            }
+            Duplicate => {
+                if self.tabs.len() < TAB_LIMIT {
+                    self.open(&url, false);
+                    self.sync(cx);
+                    self.panel = None
+                } else {
+                    self.notify("Tab limit reached")
+                }
+            }
+            SiteMedia(block) => {
+                let origin = player::origin(self.current());
+                if origin.is_empty() {
+                    return;
+                }
+                let p = &mut self.profile.state;
+                let list = if block {
+                    &mut p.blocked_media
+                } else {
+                    &mut p.quiet_sites
+                };
+                if list.contains(&origin) {
+                    list.retain(|s| s != &origin)
+                } else if list.len() < 128 {
+                    list.push(origin)
+                } else {
+                    self.notify("Site preference limit reached");
+                    return;
+                }
+                self.close_player(cx);
+                self.profile.save()
+            }
             Minimize => w.minimize_window(),
             Maximize => w.zoom_window(),
             Exit => {
@@ -964,6 +1056,10 @@ impl Browser {
             Toggle(key) => {
                 let p = &mut self.profile.state;
                 let v = match key {
+                    "media" => &mut p.media_enabled,
+                    "muted" => &mut p.media_muted,
+                    "images" => &mut p.show_images,
+                    "secure" => &mut p.secure_links,
                     "block" => &mut p.block_ads,
                     "scripts" => &mut p.scripts,
                     "history" => &mut p.keep_history,
@@ -976,9 +1072,10 @@ impl Browser {
                     _ => return,
                 };
                 *v = !*v;
-                if matches!(key, "scripts" | "block") {
+                if matches!(key, "scripts" | "block" | "images" | "secure") {
                     for tab in &mut self.tabs {
-                        tab.view.set_policy(p.scripts, p.block_ads)
+                        tab.view.set_policy(p.scripts, p.block_ads);
+                        tab.view.set_content_policy(p.show_images, p.secure_links);
                     }
                     self.notify(
                         "Settings applied to new page loads. Reload open pages to update them.",
@@ -1514,6 +1611,7 @@ impl Browser {
             )
     }
     fn document(&mut self, w: &mut Window, cx: &Cx) -> AnyElement {
+        let has_media = self.can_play();
         let area = self.area;
         let t = self.current_mut();
         if t.size != area {
@@ -1567,7 +1665,9 @@ impl Browser {
                 .into_any_element();
         }
         if let Some(pic) = &t.page_image {
-            let top = BAR + if t.site().is_some() { SITE_BAR } else { 0. };
+            let top = BAR
+                + if t.site().is_some() { SITE_BAR } else { 0. }
+                + if has_media { SITE_BAR } else { 0. };
             let pt = move |p: Point<Pixels>| [f32::from(p.x), f32::from(p.y) - top];
             return base
                 .id("document")
@@ -1636,7 +1736,17 @@ impl Browser {
 impl Render for Browser {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         self.area = area(w);
-        let site = self.current().site();
+        let player = self.player_view(cx);
+        let full = player.is_some() && w.is_fullscreen();
+        let show_media = player.is_none() && self.can_play();
+        let site = if player.is_some() {
+            None
+        } else {
+            self.current().site()
+        };
+        if show_media {
+            self.area[1] = self.area[1].saturating_sub(SITE_BAR as u32).max(1);
+        }
         if site.is_some() {
             self.area[1] = self.area[1].saturating_sub(SITE_BAR as u32).max(1);
         }
@@ -1649,7 +1759,9 @@ impl Render for Browser {
                 field(&self.address, current, cx)
             }
         }
-        let content = if self.current().home() {
+        let content = if let Some(view) = player {
+            view.into_any_element()
+        } else if self.current().home() {
             self.homepage(cx).into_any_element()
         } else {
             self.document(w, cx)
@@ -1663,7 +1775,7 @@ impl Render for Browser {
             .text_size(px(14.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::shortcuts))
-            .child(self.chrome(cx))
+            .when(!full, |d| d.child(self.chrome(cx)))
             .when_some(site, |d, site| {
                 d.child(
                     row()
@@ -1694,6 +1806,7 @@ impl Render for Browser {
                         ),
                 )
             })
+            .when(show_media, |d| d.child(self.media_bar(cx)))
             .child(div().flex_1().min_h_0().w_full().child(content));
         if !self.hover.is_empty() && !self.current().home() {
             root = root.child(
@@ -1745,6 +1858,8 @@ impl Render for Browser {
         root
     }
 }
+#[path = "player.rs"]
+mod player;
 #[path = "surfaces.rs"]
 mod surfaces;
 

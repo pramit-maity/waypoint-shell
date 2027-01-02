@@ -496,6 +496,22 @@ impl Browser {
             Menu => {
                 body = body
                     .child(entry("add-tab", "plus", "New tab", Do::New, "Ctrl T", cx))
+                    .child(entry(
+                        "duplicate",
+                        "plus",
+                        "Duplicate tab",
+                        Do::Duplicate,
+                        "",
+                        cx,
+                    ))
+                    .child(entry(
+                        "fullscreen",
+                        "tune",
+                        "Toggle fullscreen",
+                        Do::Media(player::Control::Full),
+                        "F11",
+                        cx,
+                    ))
                     .child(private())
                     .when(!self.closed.is_empty(), |d| {
                         d.child(entry(
@@ -604,7 +620,20 @@ impl Browser {
                     .child(switch("glass", "Glass effect", p.glass, c, cx))
                     .child(home())
                     .child(self.zoom_controls(cx))
+                    .child(section("MEDIA"))
+                    .child(switch("media","Allow media playback",p.media_enabled,c,cx))
+                    .child(switch("muted","Start muted",p.media_muted,c,cx))
+                    .child(note("Click Play to load a file. Nothing plays automatically."))
+                    .when(!player::origin(t).is_empty(),|d|{
+                        let site=player::origin(t);
+                        d.child(note(short(&site,43)))
+                        .child(entry("site-quiet","tune",if p.quiet_sites.contains(&site){"Remove site mute"}else{"Start muted on this site"},Do::SiteMedia(false),"",cx))
+                        .child(entry("site-block","shield",if p.blocked_media.contains(&site){"Allow media on this site"}else{"Block media on this site"},Do::SiteMedia(true),"",cx))
+                    })
                     .child(section("PRIVACY AND SITES"))
+                    .child(switch("images","Load page images",p.show_images,c,cx))
+                    .child(switch("secure","HTTPS only for public sites",p.secure_links,c,cx))
+                    .child(entry("cache","reload","Clear HTTP cache",Do::ClearCache,"",cx))
                     .child(filter())
                     .child(switch("scripts", "Enable JavaScript", p.scripts, c, cx))
 .child(note("Rustium renders all pages. Complex scripts, media and account features are experimental."))
@@ -627,7 +656,7 @@ impl Browser {
                     .child(private())
                     .child(
                         note(format!(
-                            "Waypoint {}   ·   Rustium 0.6.0   ·   GPUI",
+                            "Waypoint {}   ·   Rustium 0.7.0",
                             env!("CARGO_PKG_VERSION")
                         ))
                         .mt_3(),

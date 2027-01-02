@@ -291,3 +291,108 @@ fn cross_origin_auto_navigation_is_rejected() {
     assert_eq!(r["title"], "Blocked");
     assert_eq!(r["url"], u.as_str());
 }
+
+#[test]
+fn markup_is_discovered_but_csp_can_deny_it() {
+    for (mime, n) in [
+        ("text/html", 1),
+        ("text/html\r\nContent-Security-Policy: media-src 'none'", 0),
+        ("text/html\r\nContent-Security-Policy: media-src 'self'", 1),
+        (
+            "text/html\r\nContent-Security-Policy: media-src 'self'\r\nContent-Security-Policy: default-src 'none'",
+            0,
+        ),
+    ] {
+        let u = fixture(
+            mime,
+            "<video controls><source src='/clip.mp4' type='video/mp4'></video>",
+        );
+        let s = Client::default().source(&u, || false).unwrap();
+        assert_eq!(s.media.len(), n, "{mime}");
+    }
+}
+#[test]
+fn script_created_video_reaches_browser() {
+    let u = fixture(
+        "text/html",
+        r#"<body><script>let v=document.createElement('video'); if(v.canPlayType('video/mp4')){v.controls=true;v.src='/video.mp4'; document.body.appendChild(v);}</script>"#,
+    );
+    let r = inspected(&u);
+    assert_eq!(r["script_errors"], 0);
+    assert_eq!(r["media_candidates"], 1);
+}
+#[test]
+fn native_media_worker_decodes_picture_and_sound() {
+    use std::process::{Command, Stdio};
+    let input = include_bytes!("media/clock.mp4");
+    for start in [0u32, 1000] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_waypoint-media"))
+            .arg("--decode-v1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(&start.to_le_bytes()).unwrap();
+        pipe.write_all(input).unwrap();
+        drop(pipe);
+        let mut data = child.stdout.take().unwrap();
+        let read = |r: &mut std::process::ChildStdout| rustium_media::word(r).unwrap();
+        assert_eq!(read(&mut data), rustium_media::MAGIC);
+        assert!((1950..2100).contains(&read(&mut data)));
+        assert_eq!(read(&mut data), 44100);
+        let samples = read(&mut data) as usize;
+        assert!((170000..190000).contains(&samples));
+        assert_eq!(read(&mut data), 1);
+        let mut audio = vec![0; samples * 2];
+        data.read_exact(&mut audio).unwrap();
+        assert!(audio.iter().any(|&s| s != 0));
+        let mut times = vec![];
+        let mut frames = vec![];
+        loop {
+            let t = read(&mut data);
+            if t == u32::MAX {
+                break;
+            }
+            assert_eq!((read(&mut data), read(&mut data)), (160, 90));
+            let mut data_frame = vec![0; 160 * 90 * 4];
+            data.read_exact(&mut data_frame).unwrap();
+            times.push(t);
+            frames.push(data_frame)
+        }
+        assert!(child.wait().unwrap().success());
+        assert_eq!(times[0], start);
+        assert_eq!(frames.len(), if start == 0 { 24 } else { 12 });
+        assert!(times.windows(2).all(|ts| ts[0] < ts[1]));
+        assert!(frames.windows(2).all(|fs| fs[0] != fs[1]));
+    }
+}
+#[test]
+fn no_navigation_fetch_before_play() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/clock.mp4?token=redacted",
+        l.local_addr().unwrap()
+    ))
+    .unwrap();
+    let c = Client::default();
+    let s = c.source(&url, || false).unwrap();
+    assert_eq!(s.media.len(), 1);
+    l.set_nonblocking(true).unwrap();
+    assert!(l.accept().is_err());
+    l.set_nonblocking(false).unwrap();
+    let fixture = thread::spawn(move || {
+        let (mut stream, _) = l.accept().unwrap();
+        let mut req = [0; 4096];
+        let n = stream.read(&mut req).unwrap();
+        let header = String::from_utf8_lossy(&req[..n]).to_lowercase();
+        assert!(!header.contains("\ncookie:"));
+        assert!(header.contains("video/mp4"));
+        let bytes = include_bytes!("media/clock.mp4");
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).unwrap();
+        stream.write_all(bytes).unwrap()
+    });
+    let raw = c.media_bytes(&url, &s.media[0]).unwrap();
+    assert_eq!(raw, include_bytes!("media/clock.mp4"));
+    fixture.join().unwrap();
+}

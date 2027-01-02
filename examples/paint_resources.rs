@@ -25,6 +25,7 @@ const FONT: &str = "/static/fonts/NotoSans-Japanese.fdf96f36f855.ttf";
 
 fn paint(base: &str, html: String, requests: usize) -> Vec<u8> {
     let source = Source {
+        media: vec![],
         live: None,
         script_note: None,
         url: Url::parse(base).unwrap(),
