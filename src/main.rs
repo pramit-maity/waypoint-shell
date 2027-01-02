@@ -6,15 +6,21 @@ use browser_shell::{
     Result, checks,
     nav::{HOME, address},
     net::Client,
-    page::Page,
+    rustium::render_source,
 };
 use std::{env, fs::File, io::BufWriter, process::ExitCode, time::Duration};
 mod desktop;
+mod icons;
+mod input;
+mod news;
+mod online;
+mod start;
 fn run() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
+        Some("--version" | "-V") => println!("Waypoint 0.7.0 • Rustium 0.6.0"),
         Some("-h" | "--help") => println!(
-            "Waypoint Desktop 0.5.0\nwaypoint [ADDRESS]\nwaypoint --self-test\nwaypoint --inspect URL\nwaypoint --snapshot URL OUTPUT.png [WIDTH HEIGHT]\nNo arguments opens a local start page. Only use public test pages."
+            "Waypoint Desktop 0.7.0 • Rustium 0.6.0\nwaypoint [ADDRESS]\nwaypoint --self-test\nwaypoint --inspect URL\nwaypoint --snapshot URL OUTPUT.png [WIDTH HEIGHT]\nNo arguments opens a local start page. Only use public test pages."
         ),
         Some("--self-test") => {
             checks::installed()?;
@@ -37,7 +43,7 @@ fn run() -> Result<()> {
             };
             let client = Client::default();
             let source = client.source(&address(&args[1])?, || false)?;
-            let mut page = Page::new(source, client, size, 1.)?;
+            let mut page = render_source(source, client, size, 1.)?;
             page.settle(Duration::from_secs(75))?;
             let mut pixels = page.pixels()?;
             if save {

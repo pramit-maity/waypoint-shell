@@ -1,0 +1,65 @@
+Rustium Permission License 1.0
+Copyright (c) 2026 Pramit Maity and the respective contributors.
+All rights reserved except as expressly granted below.
+
+1. Scope
+
+This license covers original Rustium code, artwork and documentation that
+the rights holders can license, including the Rustium embedding API in
+rustium.rs. It also covers copies of that material embedded in another
+repository. It does not replace the Waypoint Community License, the MIT
+license for Waypoint Storage, font licenses or other third-party terms.
+Earlier grants of rights over existing material are unaffected. See
+NOTICE.md for the file boundaries in the Rustium repository.
+
+2. Free inspection and contributions
+
+You may read, study, clone, build, run locally and test the covered work
+without payment for inspection, evaluation, bug reporting or preparing a
+contribution to Rustium or its official Waypoint integration. You may
+modify it and share the changes through a project fork, issue or pull
+request for those purposes. Retain the notices and identify your changes.
+These permissions do not authorize deploying a product or service.
+Nothing here limits rights granted by applicable law or by the GitHub
+Terms of Service, including viewing and forking a public repository.
+
+3. Prior written permission for other uses
+
+For any other use of covered material, obtain written permission from
+Pramit Maity before proceeding. This includes copying beyond section 2,
+embedding the code in a separate browser, creating a derivative product,
+deploying it internally, operating a service, redistributing source or
+binaries, sublicensing, selling or charging for access. This applies to
+both free and commercial projects.
+
+Request permission at https://github.com/pramit-maity/Rustium/issues/new
+using the title "Permission request" and describe the proposed use.
+Do not post confidential information. Pramit Maity may decline, grant
+permission free of charge, or offer paid terms. An issue, a fork, a
+contribution, silence or a payment alone does not grant a license.
+Only the scope explicitly approved in writing is authorized. Separate
+permissions may be required from other rights holders.
+
+4. Authorship and contributions
+
+Do not remove attribution, present another person's work as your own or
+imply endorsement. No rights to project names or logos are granted for
+branding another product. Contributors keep ownership of their work.
+By deliberately submitting original material for inclusion under these
+terms, you confirm that you can license it and grant Pramit Maity a
+nonexclusive, worldwide, perpetual, royalty-free license to reproduce,
+modify, distribute and sublicense your contribution as part of Rustium
+and its integrations on free or paid terms. This grant applies only to
+original submissions under this license. Changes to separately licensed
+files follow their respective licenses.
+
+5. Enforcement and disclaimer
+
+Unauthorized copying, use or distribution may result in legal action
+by the relevant rights holders, subject to applicable law. Permissions
+under this license end on breach. Rights under separate licenses and
+rights that cannot lawfully be excluded remain unaffected.
+
+The work is provided as is, without warranty. To the extent permitted
+by applicable law the authors and contributors disclaim liability for
+losses arising from use of the work.

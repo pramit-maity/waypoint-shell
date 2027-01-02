@@ -9,8 +9,20 @@ use std::{
 };
 use url::Url;
 
-type Update = (Option<String>, Vec<String>, usize);
-#[derive(Debug)]
+type Update = (
+    Option<String>,
+    Vec<String>,
+    usize,
+    (Option<String>, Vec<String>),
+);
+impl std::fmt::Debug for Live {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Live")
+            .field("restricted", &self.restricted)
+            .field("errors", &self.errors)
+            .finish_non_exhaustive()
+    }
+}
 pub struct Live {
     input: mpsc::SyncSender<Option<String>>,
     output: mpsc::Receiver<Result<Update>>,
@@ -19,6 +31,8 @@ pub struct Live {
     next: Option<Instant>,
     ticks: usize,
     pub errors: usize,
+    pub restricted: bool,
+    pub(crate) changes: (Option<String>, Vec<String>),
 }
 impl Drop for Live {
     fn drop(&mut self) {
@@ -52,6 +66,13 @@ fn read(r: &mut impl Read) -> Result<Update> {
     if out.0.as_ref().is_some_and(|s| s.len() > 5 << 20) {
         return Err("Document limit".into());
     }
+    let (url, writes) = &out.3;
+    if url.as_ref().is_some_and(|s| s.len() > 8192)
+        || writes.len() > 32
+        || writes.iter().any(|s| s.len() > 4096)
+    {
+        return Err("Document action limit".into());
+    }
     Ok(out)
 }
 impl Live {
@@ -59,6 +80,16 @@ impl Live {
         url: &Url,
         html: &str,
         scripts: Vec<(String, String)>,
+        cancel: impl Fn() -> bool,
+    ) -> Result<(Self, String)> {
+        Self::with_policy(url, html, scripts, vec![], String::new(), cancel)
+    }
+    pub fn with_policy(
+        url: &Url,
+        html: &str,
+        scripts: Vec<(String, String)>,
+        policies: Vec<String>,
+        visible: String,
         cancel: impl Fn() -> bool,
     ) -> Result<(Self, String)> {
         let exe = std::env::current_exe()
@@ -93,8 +124,16 @@ impl Live {
             next: None,
             ticks: 0,
             errors: 0,
+            changes: Default::default(),
+            restricted: !policies.is_empty(),
         };
-        let init = (url.to_string(), html.to_string(), scripts);
+        let init = (
+            url.to_string(),
+            html.to_string(),
+            scripts,
+            policies,
+            visible,
+        );
         std::thread::Builder::new()
             .name("document bridge".into())
             .spawn(move || {
@@ -127,12 +166,16 @@ impl Live {
             }
         }
     }
-    fn accept(&mut self, (html, errors, remaining): Update) -> Option<String> {
+    fn accept(&mut self, (html, errors, remaining, changes): Update) -> Option<String> {
+        self.changes = changes;
         self.errors += errors.len();
         self.busy = None;
         self.next =
             (remaining > 0 && self.ticks < 80).then(|| Instant::now() + Duration::from_millis(250));
         html
+    }
+    pub(crate) fn in_flight(&self) -> bool {
+        self.busy.is_some()
     }
     pub fn waiting(&self) -> bool {
         self.busy.is_some() || self.next.is_some()

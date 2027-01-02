@@ -67,11 +67,15 @@ impl Page {
             let config = DocumentConfig {
                 base_url: Some(source.url.to_string()),
                 viewport: Some(dimensions(size, scale)?),
-                net_provider: Some(Arc::new(Resources {
-                    client,
-                    page: source.url.clone(),
-                    stats: stats.clone(),
-                })),
+                net_provider: if source.live.as_ref().is_some_and(|w| w.restricted) {
+                    None
+                } else {
+                    Some(Arc::new(Resources {
+                        client,
+                        page: source.url.clone(),
+                        stats: stats.clone(),
+                    }))
+                },
                 ..Default::default()
             };
             let parsed = crate::bridge::parse(

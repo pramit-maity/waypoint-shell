@@ -1,6 +1,6 @@
 [package]
 name = "browser-shell"
-version = "0.5.0"
+version = "0.7.0"
 license-file = "LICENSE"
 edition = "2024"
 rust-version = "1.96"
@@ -13,8 +13,11 @@ name = "waypoint"
 path = "src/main.rs"
 
 [dependencies]
-eframe = {version="=0.32.3", default-features=false, features=["glow","default_fonts","x11"]}
-winit = {version="0.30",default-features=false,features=["x11","rwh_06"]}
+gpui = {version="=0.3.0", default-features=false, features=["x11","windows-manifest"]}
+gpui_platform = {version="=0.3.0", features=["x11"]}
+quick-xml = "0.41"
+time = {version = "0.3",features=["local-offset","parsing"]}
+unicode-segmentation = "1"
 url = "2.5"
 encoding_rs = "0.8"
 base64 = "0.23"
@@ -71,9 +74,9 @@ version="0.4"
 [dependencies.tempfile]
 version="3"
 [target.'cfg(windows)'.dependencies]
-rfd={version="0.15",default-features=false}
 windows-sys={version="0.61",features=["Win32_Foundation","Win32_Security_Cryptography","Win32_System_Memory","Win32_UI_WindowsAndMessaging"]}
 [patch.crates-io]
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 stylo = { path = "../browser-layout/vendor/stylo" }
 blitz-dom = {path="../browser-layout/vendor/blitz-dom"}
 taffy = {path="../browser-layout/vendor/taffy"}

@@ -1,4 +1,6 @@
 //! Bounded HTTP transport shared by the CLI, the shell and the standalone preview renderer.
+#[path = "../../browser-runtime/src/policy.rs"]
+mod policy;
 use crate::{
     Result, demo,
     nav::{Ticket, allowed},
@@ -57,6 +59,7 @@ impl Workers {
 pub struct Client {
     loader: Arc<Result<browser_loader::Loader>>,
     pub javascript: bool,
+    pub block_ads: bool,
     pub assets: Workers,
 }
 #[derive(Debug)]
@@ -77,6 +80,7 @@ impl Default for Client {
     fn default() -> Self {
         Self {
             javascript: true,
+            block_ads: false,
             loader: Arc::new(
                 browser_loader::Loader::with_limits(browser_loader::Limits {
                     max_bytes: MAX_HTML as usize,
@@ -237,7 +241,11 @@ impl Client {
                 url.clone(),
                 accept,
                 MAX_FONT as usize,
-                |p, u| asset_allowed(p, u).is_ok(),
+                if self.block_ads {
+                    filtered_asset
+                } else {
+                    |p, u| asset_allowed(p, u).is_ok()
+                },
             )) {
                 Ok(r) => r,
                 Err(e) => {
@@ -297,18 +305,66 @@ impl Client {
         self.source(&t.url, || t.cancelled())
     }
     pub fn source(&self, u: &Url, cancel: impl Fn() -> bool) -> Result<Source> {
+        let mut current = u.clone();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if cancel() {
+                return Err("Stopped".into());
+            }
+            let (mut source, readable) = self.document(&current, &cancel)?;
+            if cancel() {
+                return Err("Stopped".into());
+            }
+            if let Some(live) = source.live.as_mut()
+                && let Some(target) = self.take_effects(&source.url, live)
+                && (200..300).contains(&source.status)
+                && seen.len() < 3
+                && seen.insert(target.clone())
+            {
+                if target[..url::Position::AfterQuery] == source.url[..url::Position::AfterQuery]
+                    && target.fragment() != source.url.fragment()
+                {
+                    source.url = target;
+                } else {
+                    current = target;
+                    continue;
+                }
+            }
+            if readable
+                && (200..300).contains(&source.status)
+                && let Some(view) = crate::reader::view(&source.url, &source.html)
+            {
+                source.live = None;
+                source.html = view.markup;
+                source.script_note = Some(view.note.into());
+            }
+            return Ok(source);
+        }
+    }
+    pub(crate) fn take_effects(&self, page: &Url, live: &mut crate::live::Live) -> Option<Url> {
+        let (intent, writes) = std::mem::take(&mut live.changes);
+        if let Ok(loader) = self.loader.as_ref() {
+            loader.store_document_cookies(page, &writes)
+        }
+        let target = Url::parse(&intent?).ok()?;
+        (target.origin() == page.origin() && network(&target).is_ok()).then_some(target)
+    }
+    fn document(&self, u: &Url, cancel: &impl Fn() -> bool) -> Result<(Source, bool)> {
         allowed(u)?;
         if cancel() {
             return Err("Stopped".into());
         }
         if u.scheme() == "waypoint" {
-            return Ok(Source {
-                url: u.clone(),
-                live: None,
-                script_note: None,
-                html: demo::document(u.path()),
-                status: 200,
-            });
+            return Ok((
+                Source {
+                    url: u.clone(),
+                    live: None,
+                    script_note: None,
+                    html: demo::document(u.path()),
+                    status: 200,
+                },
+                false,
+            ));
         }
         let loader = self.loader.as_ref().as_ref().map_err(Clone::clone)?;
         let result = block(loader.load(u.clone())).map_err(|e| match e {
@@ -321,8 +377,13 @@ impl Client {
             return Err("Stopped".into());
         }
         allowed(&result.final_url)?;
-        let policy = result.headers.contains_key("content-security-policy")
-            || result.headers.contains_key("content-disposition");
+        let disposition = result.headers.contains_key("content-disposition");
+        let mut policies: Vec<String> = result
+            .headers
+            .get_all("content-security-policy")
+            .iter()
+            .map(|v| v.to_str().unwrap_or("script-src 'none'").to_owned())
+            .collect();
         let status = result.status.as_u16();
         if matches!(status, 204 | 205 | 304) {
             return Err(format!("No new document (HTTP {status})"));
@@ -374,18 +435,27 @@ impl Client {
                 .windows(7)
                 .any(|w| w.eq_ignore_ascii_case(b"<script"))
         {
-            if policy
-                || html
-                    .to_ascii_lowercase()
-                    .contains("content-security-policy")
+            if disposition
+                || !meta_policies(&html, &mut policies)
+                || policy::Rules::new(&policies).blocked()
             {
                 script_note = Some("Scripts skipped by document policy".into());
             } else {
-                let scripts = self.scripts(&body.url, &html, &cancel);
+                if !policies.is_empty() {
+                    script_note = Some("Document policy · isolated scripts".into())
+                }
+                let scripts = self.scripts(&body.url, &html, &policies, cancel);
                 if cancel() {
                     return Err("Stopped".into());
                 }
-                match crate::live::Live::start(&body.url, &html, scripts, &cancel) {
+                match crate::live::Live::with_policy(
+                    &body.url,
+                    &html,
+                    scripts,
+                    policies,
+                    loader.document_cookies(&body.url),
+                    cancel,
+                ) {
                     Ok((worker, snapshot)) => {
                         live = Some(worker);
                         html = snapshot
@@ -397,14 +467,45 @@ impl Client {
         if cancel() {
             return Err("Stopped".into());
         }
-        Ok(Source {
-            live,
-            script_note,
-            url: body.url,
-            status: body.status,
-            html,
-        })
+        Ok((
+            Source {
+                live,
+                script_note,
+                url: body.url,
+                status: body.status,
+                html,
+            },
+            !disposition && matches!(media.as_str(), "text/html" | "application/xhtml+xml" | ""),
+        ))
     }
+}
+fn meta_policies(html: &str, policies: &mut Vec<String>) -> bool {
+    if !html
+        .as_bytes()
+        .windows(5)
+        .any(|s| s.eq_ignore_ascii_case(b"<meta"))
+    {
+        return true;
+    }
+    let Ok(doc) = (browser_dom::ParseOptions {
+        scripting: true,
+        ..Default::default()
+    })
+    .parse(html) else {
+        return false;
+    };
+    for id in doc.by_tag("meta") {
+        let n = doc.node(id);
+        if n.attribute("http-equiv")
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("content-security-policy"))
+        {
+            policies.push(n.attribute("content").unwrap_or("script-src 'none'").into());
+            if policies.len() > 32 {
+                return false;
+            }
+        }
+    }
+    true
 }
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -563,7 +664,13 @@ impl NetProvider for Resources {
         } else if stats.cancelled.load(Ordering::Acquire) {
             Err("Stopped".into())
         } else {
-            asset_allowed(&page, &u)
+            asset_allowed(&page, &u).and_then(|_| {
+                if client.block_ads && crate::filter::blocked(&u) {
+                    Err("Blocked by Waypoint".into())
+                } else {
+                    Ok(())
+                }
+            })
         };
         if let Err(reason) = policy {
             finish.fail(handler, u, reason);
@@ -624,6 +731,57 @@ impl NetProvider for Resources {
 mod tests {
     use super::*;
     #[test]
+    fn blocker_applies_to_requests_and_redirects() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let page = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let addr = page.join("ads.js").unwrap();
+        let redirect = page.join("go").unwrap();
+        let requests = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 4096];
+                let n = stream.read(&mut request).unwrap();
+                let path = String::from_utf8_lossy(&request[..n])
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .to_string();
+                let reply = if path == "/go" {
+                    "HTTP/1.1 302 Found\r\nLocation: /ads.js\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+                paths.push(path);
+            }
+            paths
+        });
+        let mut client = Client::default();
+        let get = |c: &Client, url: &Url| {
+            c.get(
+                url.clone(),
+                &page,
+                || false,
+                &mut ResourceReport::new(url),
+                "*/*",
+            )
+        };
+        client.block_ads = true;
+        assert!(get(&client, &addr).is_err());
+        assert!(get(&client, &redirect).is_err());
+        client.block_ads = false;
+        assert!(get(&client, &redirect).is_ok());
+        assert_eq!(requests.join().unwrap(), ["/go", "/go", "/ads.js"]);
+    }
+    #[test]
     fn rejected_reservation_preserves_capacity_for_smaller_assets() {
         let mut budget = Budget::default();
         budget.charge(TOTAL_BYTES - 1024, 23_999_999).unwrap();
@@ -651,7 +809,13 @@ fn block<F: std::future::Future>(f: F) -> F::Output {
 impl Client {
     /// Preload same-origin classic and module entry scripts through the tab's
     /// HTTP stack. The worker still owns script evaluation and submodule loading.
-    fn scripts(&self, page: &Url, html: &str, stop: &impl Fn() -> bool) -> Vec<(String, String)> {
+    fn scripts(
+        &self,
+        page: &Url,
+        html: &str,
+        policies: &[String],
+        stop: &impl Fn() -> bool,
+    ) -> Vec<(String, String)> {
         let Ok(loader) = self.loader.as_ref() else {
             return vec![];
         };
@@ -666,6 +830,10 @@ impl Client {
             .by_tag("base")
             .find_map(|id| page.join(doc.node(id).attribute("href")?).ok())
             .unwrap_or_else(|| page.clone());
+        let rules = policy::Rules::new(policies);
+        if !policies.is_empty() && doc.by_tag("base").next().is_some() {
+            return vec![];
+        }
         let mut urls = Vec::new();
         for id in doc.by_tag("script") {
             let node = doc.node(id);
@@ -683,6 +851,11 @@ impl Client {
                     | "text/ecmascript"
             ) || node.attribute("nomodule").is_some()
                 || node.attribute("integrity").is_some()
+            {
+                continue;
+            }
+            if !policies.is_empty()
+                && (kind == "module" || !rules.permits(node.attribute("nonce").unwrap_or(""), true))
             {
                 continue;
             }
@@ -707,11 +880,20 @@ impl Client {
             for url in urls {
                 let loader = loader.clone();
                 let base = page.clone();
+                let filter = self.block_ads;
                 jobs.spawn(async move {
                     let r = loader
-                        .asset(&base, url.clone(), "*/*", 2 << 20, |p, u| {
-                            p.origin() == u.origin() && asset_allowed(p, u).is_ok()
-                        })
+                        .asset(
+                            &base,
+                            url.clone(),
+                            "*/*",
+                            2 << 20,
+                            if filter {
+                                filtered_script
+                            } else {
+                                |p, u| p.origin() == u.origin() && asset_allowed(p, u).is_ok()
+                            },
+                        )
                         .await
                         .ok()?;
                     let media = mime(r.headers.get("content-type")?.to_str().ok()?);
@@ -746,4 +928,11 @@ impl Client {
             scripts
         })
     }
+}
+
+fn filtered_asset(p: &Url, u: &Url) -> bool {
+    asset_allowed(p, u).is_ok() && !crate::filter::blocked(u)
+}
+fn filtered_script(p: &Url, u: &Url) -> bool {
+    p.origin() == u.origin() && filtered_asset(p, u)
 }

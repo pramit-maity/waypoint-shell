@@ -1,3 +1,7 @@
+The local preview uses Rustium for all sites. Historical platform notices are retained for attribution only.
+
+GPUI 0.3.0 provides the desktop and input example. The input adaptation is in [input.rs](src/input.rs). See [additional notices](../../installer/GPUI-NOTICES.txt) and [GPUI license](src/GPUI-LICENSE.txt). The original component inventory follows.
+
 # Sources and acknowledgments
 
 The navigation controller, native window controls, networking adapter, rendering adapter, built-in pages and checks are implemented in Rust. The stand-alone preview uses eframe and egui, winit, Blitz, Stylo, Parley, Vello CPU, ureq, rustls with the RustCrypto provider, and the URL crate. The CSS pages and original landscape illustration are built into the executable. No code from Components 1 through 8 is linked.

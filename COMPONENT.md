@@ -1,4 +1,12 @@
-# Waypoint 0.1.1 · Browser component 9
+# Waypoint Shell 0.6.0 · Component 09
+
+The [current desktop guide](README.md) covers the GPUI browser, native view helper, site compatibility, wallpaper options and builds. [Download the integrated app](https://github.com/pramit-maity/waypoint-shell/releases/tag/0.6.0) with the three matching helpers.
+
+## Earlier navigation prototype
+
+The following historical notes describe the original standalone demonstration. Its paths, screenshots and commands are retained for reference.
+
+### Waypoint 0.1.1
 
 A standalone Rust navigation controller and desktop shell. Use the address bar to load a public page, or try the illustrated field notes offline. Each tab keeps its own history, scroll positions and zoom.
 

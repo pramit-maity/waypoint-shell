@@ -142,3 +142,152 @@ fn same_origin_script_and_language() {
     assert_eq!(data["script_errors"], 0);
     handle.join().unwrap()
 }
+
+fn inspected(url: &Url) -> serde_json::Value {
+    let r = std::process::Command::new(env!("CARGO_BIN_EXE_waypoint"))
+        .args(["--inspect", url.as_str()])
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    serde_json::from_slice(&r.stdout).unwrap()
+}
+#[test]
+fn nonce_checks_in_worker_and_no_string_eval() {
+    let u = fixture(
+        "text/html\r\nContent-Security-Policy: default-src 'none'; script-src 'nonce-Permit' 'strict-dynamic' 'unsafe-inline'",
+        r#"<title>Start</title><script nonce="Permit">document.title='Ran';try{eval("document.title='Escape'")}catch(e){document.title+=' safely'}</script>
+    <script nonce="permit">document.title='Wrong case'</script><script>document.title='Missing nonce'</script>"#,
+    );
+    let r = inspected(&u);
+    assert_eq!(r["title"], "Ran safely");
+    assert_eq!(r["script_active"], true);
+    assert_eq!(r["script_errors"], 0);
+}
+#[test]
+fn meta_intersects_headers_and_ordinary_text_is_inert() {
+    let u = fixture(
+        "text/html\r\nContent-Security-Policy: script-src 'nonce-One'",
+        r#"<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-Two'"><title>Safe</title><script nonce="One">document.title="Oops"</script>"#,
+    );
+    assert_eq!(inspected(&u)["title"], "Safe");
+    let u = fixture(
+        "text/html",
+        r#"<p>Content-Security-Policy</p><script>document.title="Normal"</script>"#,
+    );
+    assert_eq!(inspected(&u)["title"], "Normal");
+    let u = fixture(
+        "text/html\r\nContent-Security-Policy: default-src 'none'\r\nContent-Security-Policy: script-src 'nonce-One'",
+        r#"<title>Safe</title><script nonce="One">document.title="Oops"</script>"#,
+    );
+    let r = inspected(&u);
+    assert_eq!(r["title"], "Safe");
+    assert_eq!(r["script_active"], false);
+}
+#[test]
+fn revalidating_assets_send_cache_control() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/rss", l.local_addr().unwrap())).unwrap();
+    let h = thread::spawn(move || {
+        let (mut stream, _) = l.accept().unwrap();
+        let mut buf = [0; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nContent-Type: application/rss+xml\r\nConnection: close\r\n\r\n<rss/>").unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_lowercase()
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let loader = browser_loader::Loader::with_limits(Default::default())
+        .unwrap()
+        .with_revalidation(true);
+    let res = rt
+        .block_on(
+            loader.asset(&url, url.clone(), "application/rss+xml", 1024, |p, u| {
+                p.origin() == u.origin()
+            }),
+        )
+        .unwrap();
+    assert_eq!(res.body, b"<rss/>");
+    let headers = h.join().unwrap();
+    assert!(headers.contains("cache-control: no-cache"));
+    assert!(!headers.contains("cookie:"));
+}
+fn two_pages(
+    first: &'static str,
+    header: &'static str,
+    second: &'static str,
+    media: &'static str,
+) -> (serde_json::Value, String) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let u = Url::parse(&format!("http://{}/start", l.local_addr().unwrap())).unwrap();
+    let h = thread::spawn(move || {
+        l.set_nonblocking(true).unwrap();
+        let timeout = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        let mut req = String::new();
+        for (headers, body, mime) in [(header, first, "text/html"), ("", second, media)] {
+            let mut stream = loop {
+                assert!(std::time::Instant::now() < timeout, "navigation timeout");
+                if let Ok((s, _)) = l.accept() {
+                    break s;
+                }
+                thread::sleep(std::time::Duration::from_millis(20));
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            write!(stream,"HTTP/1.1 200 OK\r\n{headers}Content-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+        req
+    });
+    let r = inspected(&u);
+    (r, h.join().unwrap())
+}
+#[test]
+fn same_origin_document_navigation_and_cookie_isolation() {
+    let (r, second) = two_pages(
+        r#"<title>Start</title><script>
+                 if (document.cookie === "friendly=visible" && window.location === document.location) {
+                    document.cookie="private=wrong; Path=/";
+                    document.cookie="theme=night; Path=/";
+                    document.cookie="restricted=no; Path=/; HttpOnly";
+                    document.cookie="cross=no; Domain=example.org";
+                    location.replace("/done?color=blue");
+                 }</script>"#,
+        "Set-Cookie: private=locked; Path=/; HttpOnly\r\nSet-Cookie: friendly=visible; Path=/\r\n",
+        "<title>Arrived</title>",
+        "text/html",
+    );
+    assert_eq!(r["title"], "Arrived", "{r}");
+    assert!(second.starts_with("GET /done?color=blue "));
+    assert!(second.contains("private=locked") && second.contains("theme=night"));
+    assert!(
+        !second.contains("private=wrong")
+            && !second.contains("restricted=no")
+            && !second.contains("cross=no")
+    );
+}
+#[test]
+fn allowed_same_origin_external_script_with_csp() {
+    let (r, req) = two_pages(
+        r#"<title>Wait</title><script src="/bundle.js"></script><script>document.title="Denied"</script>"#,
+        "Content-Security-Policy: default-src 'none'; script-src 'self'\r\n",
+        "document.title='Started'",
+        "text/javascript",
+    );
+    assert!(req.starts_with("GET /bundle.js "));
+    assert_eq!(r["title"], "Started", "{r}");
+}
+#[test]
+fn cross_origin_auto_navigation_is_rejected() {
+    let u = fixture(
+        "text/html",
+        r#"<title>Safe</title><script>
+      try{window.location="https://example.org/other";document.title="Unexpected"}catch(e){document.title="Blocked"}
+    </script>"#,
+    );
+    let r = inspected(&u);
+    assert_eq!(r["title"], "Blocked");
+    assert_eq!(r["url"], u.as_str());
+}
